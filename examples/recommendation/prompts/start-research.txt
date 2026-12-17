@@ -1,0 +1,15 @@
+Start a new experiment using the ml-trainer-light skill to improve next-item sequential recommendation performance on Beauty, Sports, Toys, Games, Yelp and MovieLens-1M.
+
+Baseline code:
+- Official repository: https://github.com/woo-joo/FLAME_SIGIR26
+- Branch: main
+- Pinned commit: 9e874bb0f7f462251755a57cc34596db2cadcd05
+- Local code and training entry point: methods/flame-original/
+
+The six official datasets are in study/data/datasets/. The evaluation configuration and scorer are in study/study.json and study/eval/score.py.
+
+There are no restrictions on the models or methods you may use, provided the task and experimental setting remain unchanged.
+
+Use all six complete datasets and follow the official data split and evaluation protocol. Preserve the next-item retrieval setting; do not add a reranker over a preselected Top-K candidate set. Use seed 42, select checkpoints by validation NDCG@20, and report NDCG@10, HR@10, NDCG@20 and HR@20 for each dataset. Keep the reserved test split out of method selection.
+
+Follow the workflow in the ml-trainer-light skill to complete the research.

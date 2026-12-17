@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Copanion — Evidence component example</title>
+  <link rel="stylesheet" href="report-shell.css">
+  <style>
+    :root { color-scheme:light; --iai-accent:#087f5b; --iai-text:#111827; --iai-muted:#4b5563; --iai-line:#dce3e0; --iai-surface:#fff; --iai-surface-soft:#f6f8f7; }
+    [data-theme="dark"] { color-scheme:dark; --iai-accent:#34d399; --iai-text:#f4f4f5; --iai-muted:#a1a1aa; --iai-line:#35353e; --iai-surface:#111116; --iai-surface-soft:#19191f; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:28px; background:var(--iai-surface-soft); color:var(--iai-text); font:14px/1.6 system-ui,sans-serif; }
+    main { max-width:780px; margin:auto; }
+    nav,dialog header { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+    nav { margin-bottom:20px; }
+    h1 { font-size:20px; margin:0; }
+    h2 { font-size:16px; margin:0 0 8px; }
+    p { color:var(--iai-muted); }
+    button { font:inherit; cursor:pointer; color:var(--iai-text); background:var(--iai-surface); border:1px solid var(--iai-line); border-radius:8px; padding:7px 12px; }
+    dialog { position:fixed; inset:0; margin:auto; width:min(800px,92vw); padding:20px; max-height:85vh; color:var(--iai-text); background:var(--iai-surface); border:1px solid var(--iai-line); border-radius:16px; }
+    dialog::backdrop { background:#0007; backdrop-filter:blur(3px); }
+    dialog h2 { overflow-wrap:anywhere; }
+    pre { max-height:55vh; overflow:auto; overscroll-behavior:contain; white-space:pre-wrap; overflow-wrap:anywhere; padding:16px; border:1px solid var(--iai-line); border-radius:10px; background:var(--iai-surface-soft); font:12px/1.7 ui-monospace,monospace; }
+  </style>
+</head>
+<body>
+<main>
+  <nav><h1>Evidence component</h1><button id="theme" type="button">Toggle theme</button></nav>
+  <p>Preview only · Illustrative paths and text, not real research evidence.</p>
+  <section class="report-shell">
+    <h2>Supporting files</h2>
+    <p>Expand the list, then select a path to inspect the file.</p>
+    <!-- Production component: omit open so the list starts collapsed.
+         Copy only this details block into a report module, replace the demo
+         paths with L2's supplied paths, and retain data-evidence-path.
+         The GUI host handles clicks; do not copy the mock reader below. -->
+    <details class="shell-evidence" open>
+      <summary>Evidence · 3 files</summary>
+      <ul>
+        <li><button type="button" data-evidence-path="env/hardware.md">env/hardware.md</button></li>
+        <li><button type="button" data-evidence-path="experiment/results.csv">experiment/results.csv</button></li>
+        <li><button type="button" data-evidence-path="src/quantizer.py">src/quantizer.py</button></li>
+      </ul>
+    </details>
+  </section>
+</main>
+<dialog id="viewer" aria-labelledby="file-title">
+  <header><h2 id="file-title"></h2><button id="close" type="button">Close</button></header>
+  <p>Demo file contents · In the GUI, Python reads the selected report's snapshot.</p>
+  <pre id="file-content" tabindex="0"></pre>
+</dialog>
+<script>
+  // Preview-only mock. Production uses the GUI's openProgressEvidence bridge,
+  // server-side snapshot binding, and read_progress_artifact's shared reader.
+  const samples = {
+    'env/hardware.md': '# Hardware inventory\n\n[Illustrative content]\nCPU: recorded during initialization\nGPU: recorded during initialization\nMemory: recorded during initialization',
+    'experiment/results.csv': 'run,status,metric\n' + Array.from({length:100}, (_, i) => `demo-${i+1},illustrative,not-measured`).join('\n'),
+    'src/quantizer.py': '# Illustrative source excerpt, not an experiment implementation.\ndef quantize(inputs):\n    raise NotImplementedError("Preview only")\n'
+  };
+  const viewer = document.getElementById('viewer');
+  document.getElementById('theme').addEventListener('click', () => {
+    document.documentElement.dataset.theme = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  });
+  document.getElementById('close').addEventListener('click', () => viewer.close());
+  document.querySelectorAll('[data-evidence-path]').forEach(button => {
+    button.addEventListener('click', () => {
+      const path = button.dataset.evidencePath;
+      document.getElementById('file-title').textContent = path;
+      document.getElementById('file-content').textContent = samples[path];
+      viewer.showModal();
+      document.getElementById('file-content').scrollTop = 0;
+      document.getElementById('close').focus();
+    });
+  });
+</script>
+</body>
+</html>

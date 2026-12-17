@@ -1,0 +1,74 @@
+{
+  "utc": "2026-10-12T03:57:04.357888+00:00",
+  "method": "Original official FLAME",
+  "official_commit": "9e874bb0f7f462251755a57cc34596db2cadcd05",
+  "scope": "official validation, not paper test scores",
+  "datasets": [
+    {
+      "dataset": "amazon-beauty",
+      "run_id": "acb646159b44440c",
+      "seed": 42,
+      "scope": "search",
+      "official_split": "Val",
+      "best_epoch": 73,
+      "NDCG@10": 0.06845010555164038,
+      "HR@10": 0.11586102043554085,
+      "NDCG@20": 0.07866622024341487
+    },
+    {
+      "dataset": "amazon-sports",
+      "run_id": "86ecfc13a86f4df8",
+      "seed": 42,
+      "scope": "search",
+      "official_split": "Val",
+      "best_epoch": 16,
+      "NDCG@10": 0.040006062029354715,
+      "HR@10": 0.06823417045901455,
+      "NDCG@20": 0.046938633708230204
+    },
+    {
+      "dataset": "amazon-toys",
+      "run_id": "9bb93eccdb6f4b69",
+      "seed": 42,
+      "scope": "search",
+      "official_split": "Val",
+      "best_epoch": 30,
+      "NDCG@10": 0.07599246489380063,
+      "HR@10": 0.12415001030290541,
+      "NDCG@20": 0.08550411731974905
+    },
+    {
+      "dataset": "amazon-games",
+      "run_id": "159a63bd27e14d58",
+      "seed": 42,
+      "scope": "search",
+      "official_split": "Val",
+      "best_epoch": 34,
+      "NDCG@10": 0.08952390155260001,
+      "HR@10": 0.162119902892647,
+      "NDCG@20": 0.1078479425304427
+    },
+    {
+      "dataset": "yelp",
+      "run_id": "9cb3502b7b314826",
+      "seed": 42,
+      "scope": "search",
+      "official_split": "Val",
+      "best_epoch": 15,
+      "NDCG@10": 0.03824456382023507,
+      "HR@10": 0.07237171987297343,
+      "NDCG@20": 0.04816754038003238
+    },
+    {
+      "dataset": "ml-1m",
+      "run_id": "c32b17e61ec24905",
+      "seed": 42,
+      "scope": "search",
+      "official_split": "Val",
+      "best_epoch": 165,
+      "NDCG@10": 0.14598358865330133,
+      "HR@10": 0.2718543046357616,
+      "NDCG@20": 0.1751572439010143
+    }
+  ]
+}

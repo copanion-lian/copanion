@@ -1,0 +1,19 @@
+{
+  "stage": "Enter the canonical research-* skill name of the stage being reported.",
+  "status": "Choose the stage's current status: in_progress, blocked, completed, or failed.",
+  "milestone": {
+    "description": "Summarize the meaningful research achievements and conclusions reached so far, grounded in available evidence.",
+    "evidence_paths": [
+      "Enter a workspace-relative file path supporting the summary; add paths as needed, or use an empty list when none apply."
+    ]
+  },
+  "barriers": {
+    "description": "Briefly describe the unresolved obstacles or limitations and their impacts; use an empty string when none remain.",
+    "evidence_paths": [
+      "Enter a workspace-relative file path supporting the barriers; use an empty list when none apply."
+    ]
+  },
+  "next_steps": {
+    "description": "Briefly describe the next actions and their order or dependencies, consistent with workflow_plan.json; use an empty string when no work remains."
+  }
+}

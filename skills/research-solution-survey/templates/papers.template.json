@@ -1,0 +1,18 @@
+{
+  "template": true,
+  "papers": [
+    {
+      "id": "P1",
+      "title": "replace_with_paper_title",
+      "authors": [
+        "replace_with_author_name"
+      ],
+      "year": 2026,
+      "venue": "replace_with_venue_or_source",
+      "abstract": "replace_with_retrieved_abstract",
+      "url": "replace_with_stable_source_url",
+      "bibtex": null,
+      "full_text_path": null
+    }
+  ]
+}

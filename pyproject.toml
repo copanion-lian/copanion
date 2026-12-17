@@ -1,0 +1,157 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "copanion"
+version = "0.1.0"
+description = "A generalist AI agent with LLM-driven agentic loop for complex task automation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "Copanion Team", email = "team@copanion.dev"}
+]
+keywords = ["ai", "agent", "llm", "automation", "browser", "shell"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+dependencies = [
+    "openai>=1.0.0",
+    "azure-identity>=1.15.0",
+    "playwright>=1.40.0",
+    "pydantic>=2.0.0",
+    "fastapi>=0.104.0",
+    "uvicorn>=0.24.0",
+    "python-dotenv>=1.0.0",
+    "pydantic-settings>=2.0.0",
+    "httpx>=0.25.0",
+    "pillow>=10.0.0",
+    "python-multipart>=0.0.6",
+    "aiofiles>=23.2.0",
+    "tenacity>=8.2.0",
+    "loguru>=0.7.0",
+    "ddgs>=9.0.0",
+    "chromadb>=0.4.0",
+    "mcp>=1.0.0,<2.0.0",
+    "croniter>=1.3.0",
+    "tzlocal>=5.0",
+    "aiohttp>=3.9.0",
+    "lark-oapi>=1.4.0",
+    "pycryptodome>=3.20",
+    "websockets>=12.0",
+    "sse-starlette>=1.6.0",
+    # Document processing
+    "pymupdf>=1.23.0",      # PDF text extraction
+    "openpyxl>=3.1.0",      # Excel (.xlsx) file support
+    "python-docx>=1.0.0",   # Word (.docx) document support
+    # Web crawling (ScrapeGraphAI pipeline)
+    "scrapegraphai>=1.73.0",
+    "json-repair>=0.30.0",
+    # Interactive CLI
+    "prompt_toolkit>=3.0.40",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+clipboard = [
+    "pyperclip>=1.8.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-asyncio>=0.21.0",
+    "pytest-cov>=4.1.0",
+    "pytest-rerunfailures>=15.0",
+    "black>=23.0.0",
+    "ruff>=0.1.0",
+    "mypy>=1.0.0",
+    "pre-commit>=3.0.0",
+]
+ui = [
+    "streamlit>=1.28.0",
+    "streamlit-chat>=0.1.1",
+]
+vision = [
+    "anthropic>=0.7.0",
+]
+local-models = [
+    "ollama>=0.1.0",
+    "langchain>=0.1.0",
+]
+ocr = [
+    "pytesseract>=0.3.10",  # OCR for image text extraction (requires tesseract-ocr system package)
+]
+legacy-docs = [
+    "textract-py3>=3.0.1",  # Legacy .doc/.xls/etc.; provides the textract module
+]
+
+[project.urls]
+Homepage = "https://github.com/research-release/copanion"
+Documentation = "https://github.com/research-release/copanion/blob/main/docs/README.md"
+Repository = "https://github.com/research-release/copanion.git"
+Issues = "https://github.com/research-release/copanion/issues"
+
+[project.scripts]
+copanion = "copanion.cli.entry:main"
+copanion-check-deps = "copanion.system_deps:main"
+
+[tool.setuptools]
+packages = {find = {where = ["src"]}}
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.black]
+line-length = 100
+target-version = ['py310', 'py311', 'py312']
+include = '\.pyi?$'
+extend-exclude = '''
+/(
+  # directories
+  \.eggs
+  | \.git
+  | \.hg
+  | \.mypy_cache
+  | \.tox
+  | \.venv
+  | build
+  | dist
+)/
+'''
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+select = ["E", "F", "W", "I", "N", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+# Stochastic LLM-driven tests (e2e, integration, LLM-judge assertions)
+# can flake under sustained load — a real LLM endpoint occasionally
+# returns empty/transient errors when the suite hammers it for ~20 min.
+# ``--reruns 2`` re-runs *only failed* tests up to 2 more times; unit
+# tests that pass on the first attempt are not affected. A test that
+# fails 3 attempts in a row is treated as a real, deterministic
+# failure (which is what you want — flake-suppression should never
+# mask a regression).
+addopts = "--reruns 2 --reruns-delay 1"
+markers = [
+    "e2e: End-to-end tests with real LLM calls and network access (slow, expensive)",
+    "integration: Integration tests requiring a live LLM API key",
+]

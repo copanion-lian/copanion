@@ -1,0 +1,15 @@
+{
+  "num_epoch": 200,
+  "patience": 30,
+  "batch_size": 256,
+  "learning_rate": 0.001,
+  "std": 0.02,
+  "num_latent": 64,
+  "num_head": 2,
+  "num_layer": 2,
+  "dropout": 0.5,
+  "max_len": 50,
+  "tau": 1,
+  "lambda_0": 1.0,
+  "lambda_R": 0.00001
+}

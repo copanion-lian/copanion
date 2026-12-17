@@ -1,0 +1,129 @@
+[
+  {
+    "key": "rec-copanion",
+    "nodes": 268,
+    "events": 411,
+    "results": 143,
+    "bestScore": 0.1327635367262464,
+    "strictImprovements": 23,
+    "ties": 8,
+    "explicitParents": 265,
+    "sourceRelationships": 2,
+    "rootCount": 1,
+    "ancestorReferenceTimeBounds": 0,
+    "unknownProposalTimes": 0,
+    "statuses": {
+      "baseline": 1,
+      "complete": 142,
+      "excluded": 53,
+      "pending": 70,
+      "partial": 2
+    },
+    "structure": {
+      "longestDocumentedChain": 12,
+      "timestampedSelections": 265,
+      "uniqueSelectedParents": 41,
+      "parentRevisits": 42,
+      "definition": "A revisit switches back to a previously selected parent after at least one selection of a different parent. Only timestamped, documented selections are counted. The longest chain uses documented method-parent or derivation edges, and stops at source-only edges. Source evidence and record units differ between agents; these are descriptive measures, not causal estimates."
+    },
+    "sourceHashes": {
+      "flame-exploration-trees-20261023/copanion-source.json": "2e47efa38e91696c56fa3b30dcf5de523e92d70792e8963f62663677bf3f245a",
+      "flame-exploration-trees-20261023/all-method-lineage.json": "3bd75982cd453c5a2e5b6bb19213dc77ac9e9a0e5501b4241a2d55e8f10d6d81",
+      "flame-exploration-trees-20261023/historical-best-audit.json": "55e3df0f7f63d80f257239b9b2ad885b6495e686f3e03927c6bbee28bc7c0dc9"
+    }
+  },
+  {
+    "key": "rec-codex",
+    "nodes": 757,
+    "events": 882,
+    "results": 125,
+    "bestScore": 0.1316689766025558,
+    "strictImprovements": 76,
+    "ties": 0,
+    "explicitParents": 580,
+    "sourceRelationships": 174,
+    "rootCount": 3,
+    "ancestorReferenceTimeBounds": 2,
+    "unknownProposalTimes": 757,
+    "statuses": {
+      "baseline": 1,
+      "complete": 124,
+      "partial": 327,
+      "diagnostic": 224,
+      "excluded": 79,
+      "pending": 2
+    },
+    "structure": {
+      "longestDocumentedChain": 29,
+      "timestampedSelections": 0,
+      "uniqueSelectedParents": null,
+      "parentRevisits": null,
+      "definition": "A revisit switches back to a previously selected parent after at least one selection of a different parent. Only timestamped, documented selections are counted. The longest chain uses documented method-parent or derivation edges, and stops at source-only edges. Source evidence and record units differ between agents; these are descriptive measures, not causal estimates."
+    },
+    "sourceHashes": {
+      "flame-exploration-trees-20261023/all-method-lineage.json": "3bd75982cd453c5a2e5b6bb19213dc77ac9e9a0e5501b4241a2d55e8f10d6d81",
+      "flame-exploration-trees-20261023/lineage-source.json": "6cacdbc4c2e0a296dcb1bbc41dbcaece7de9f74f1cdb35165462a7a84dc36bc2",
+      "flame-exploration-trees-20261023/whole-tree-validation.json": "e14269424ea83422f869b4f67f7c947a3c5007d526fe009d18e351f74542a91e"
+    }
+  },
+  {
+    "key": "ptb-copanion",
+    "nodes": 52,
+    "events": 77,
+    "results": 25,
+    "bestScore": 0.5,
+    "strictImprovements": 5,
+    "ties": 1,
+    "explicitParents": 51,
+    "sourceRelationships": 0,
+    "rootCount": 1,
+    "ancestorReferenceTimeBounds": 0,
+    "unknownProposalTimes": 0,
+    "statuses": {
+      "baseline": 1,
+      "pending": 27,
+      "complete": 24
+    },
+    "structure": {
+      "longestDocumentedChain": 8,
+      "timestampedSelections": 51,
+      "uniqueSelectedParents": 9,
+      "parentRevisits": 5,
+      "definition": "A revisit switches back to a previously selected parent after at least one selection of a different parent. Only timestamped, documented selections are counted. The longest chain uses documented method-parent or derivation edges, and stops at source-only edges. Source evidence and record units differ between agents; these are descriptive measures, not causal estimates."
+    },
+    "sourceHashes": {
+      "gpqa-search-trees-20261023/search_tree_data.json": "333950424241cceaffaa984c16040a288594922a3b05bbfa171cc5ba889ed37e",
+      "gpqa-method-trees-20261019/lineage_evidence.json": "cedbdaa7bec85a2e5fa299d3d20e0383b2b737a0ea983b9ee729aa9d344a5fed"
+    }
+  },
+  {
+    "key": "ptb-codex",
+    "nodes": 25,
+    "events": 46,
+    "results": 21,
+    "bestScore": 0.4,
+    "strictImprovements": 4,
+    "ties": 2,
+    "explicitParents": 14,
+    "sourceRelationships": 10,
+    "rootCount": 1,
+    "ancestorReferenceTimeBounds": 4,
+    "unknownProposalTimes": 10,
+    "statuses": {
+      "baseline": 1,
+      "complete": 19,
+      "pending": 5
+    },
+    "structure": {
+      "longestDocumentedChain": 4,
+      "timestampedSelections": 14,
+      "uniqueSelectedParents": 6,
+      "parentRevisits": 4,
+      "definition": "A revisit switches back to a previously selected parent after at least one selection of a different parent. Only timestamped, documented selections are counted. The longest chain uses documented method-parent or derivation edges, and stops at source-only edges. Source evidence and record units differ between agents; these are descriptive measures, not causal estimates."
+    },
+    "sourceHashes": {
+      "gpqa-search-trees-20261023/search_tree_data.json": "333950424241cceaffaa984c16040a288594922a3b05bbfa171cc5ba889ed37e",
+      "gpqa-method-trees-20261019/lineage_evidence.json": "cedbdaa7bec85a2e5fa299d3d20e0383b2b737a0ea983b9ee729aa9d344a5fed"
+    }
+  }
+]

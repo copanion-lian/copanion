@@ -1,0 +1,123 @@
+{
+  "repository": "https://github.com/woo-joo/FLAME_SIGIR26",
+  "commit": "9e874bb0f7f462251755a57cc34596db2cadcd05",
+  "committed_at": "2026-07-27T08:58:35Z",
+  "truncated": false,
+  "files": [
+    {
+      "path": "LICENSE",
+      "size": 35149,
+      "sha": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7"
+    },
+    {
+      "path": "README.md",
+      "size": 1009,
+      "sha": "c29971e940013f476cc6050f955fd56999b932fc"
+    },
+    {
+      "path": "datasets/amazon-beauty.txt",
+      "size": 1090094,
+      "sha": "b22eba3e9f38e34c3c510e65619ded060154ae44"
+    },
+    {
+      "path": "datasets/amazon-games.txt",
+      "size": 1233867,
+      "sha": "aa80844c45c1ab8d288b86983c8f779302452569"
+    },
+    {
+      "path": "datasets/amazon-sports.txt",
+      "size": 1707513,
+      "sha": "f71d4727a9a8e8394b594de430e56d6eb745a11b"
+    },
+    {
+      "path": "datasets/amazon-toys.txt",
+      "size": 922156,
+      "sha": "4e5d65456170160c490c6cab032d52d98cb5eaec"
+    },
+    {
+      "path": "datasets/ml-1m.txt",
+      "size": 4263043,
+      "sha": "d82edf4edd4c4eba9c87cfdde7c202cd62172845"
+    },
+    {
+      "path": "datasets/yelp.txt",
+      "size": 1977155,
+      "sha": "e1c4ad89915ed26e06838e6a74eaba66c5929bc4"
+    },
+    {
+      "path": "env.yml",
+      "size": 6480,
+      "sha": "b8fb0f3048e10a5603baf1320e6c040401f42924"
+    },
+    {
+      "path": "figures/flame.png",
+      "size": 212221,
+      "sha": "f8eec9e3448283da18b569bb2d9f06dec2efcf7c"
+    },
+    {
+      "path": "frozen_weights/amazon-beauty.pt",
+      "size": 3522802,
+      "sha": "2d4f5d13671d489122b911e41cd121a756cf2218"
+    },
+    {
+      "path": "frozen_weights/amazon-games.pt",
+      "size": 3156978,
+      "sha": "763e193db9adad1262ec778683d241582c04635a"
+    },
+    {
+      "path": "frozen_weights/amazon-sports.pt",
+      "size": 5124338,
+      "sha": "d401284072520334ac23864ab52a311d4c0abaf4"
+    },
+    {
+      "path": "frozen_weights/amazon-toys.pt",
+      "size": 3477490,
+      "sha": "947e6391cd721bb71e39bcb19200f241e43f4017"
+    },
+    {
+      "path": "frozen_weights/ml-1m.pt",
+      "size": 1299442,
+      "sha": "fa91fec00adaa34376bf98ef6bd01eb7aab36cc1"
+    },
+    {
+      "path": "frozen_weights/yelp.pt",
+      "size": 5947378,
+      "sha": "e7fea3ac9f694d0f0398bb3f3b6a592d38e486eb"
+    },
+    {
+      "path": "metrics.py",
+      "size": 656,
+      "sha": "ebe979b537e99f5f8f0b40c4511ba6d95d6fac58"
+    },
+    {
+      "path": "models/flame.py",
+      "size": 3423,
+      "sha": "21d1a24325033621e372975732ba7879d45723af"
+    },
+    {
+      "path": "models/modules.py",
+      "size": 2729,
+      "sha": "c1b469b925eca2d29c1834a97260418a6ee99d00"
+    },
+    {
+      "path": "models/sasrec.py",
+      "size": 1922,
+      "sha": "f821489c4ecccdf6a7f11e6ab2aacad8161dc0e1"
+    },
+    {
+      "path": "samplers.py",
+      "size": 1349,
+      "sha": "c72beb6ca6bd231a2cf3fdd9115502eb5c2e1919"
+    },
+    {
+      "path": "train.py",
+      "size": 3860,
+      "sha": "7a1d7b1039757982b406b37808e0e9e9b1551738"
+    },
+    {
+      "path": "utils.py",
+      "size": 2125,
+      "sha": "1b273c7b6c8f9801cf62c31e3aca9e3dc598b470"
+    }
+  ]
+}

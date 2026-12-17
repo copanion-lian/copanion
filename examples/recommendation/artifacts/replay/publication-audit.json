@@ -1,0 +1,36 @@
+{
+  "sourceSnapshot": "exploration-comparison.html (November 9, 2026 display update)",
+  "sourceSha256": "ecafd956479318f12c4f38dd882ec6d4f65739a9f5023d900345aa6db1285807",
+  "pathStringsMadePortable": 91,
+  "changes": "Machine-specific paths made portable; GPQA Codex protocol note clarified. Scientific records, method parents, scores, event order and times unchanged.",
+  "studies": [
+    {
+      "key": "rec-copanion",
+      "nodes": 268,
+      "events": 411,
+      "baseline": 0.12349042099730916,
+      "best": 0.1327635367262464
+    },
+    {
+      "key": "rec-codex",
+      "nodes": 757,
+      "events": 882,
+      "baseline": 0.12349042099730916,
+      "best": 0.1316689766025558
+    },
+    {
+      "key": "ptb-copanion",
+      "nodes": 52,
+      "events": 77,
+      "baseline": 0.18,
+      "best": 0.5
+    },
+    {
+      "key": "ptb-codex",
+      "nodes": 25,
+      "events": 46,
+      "baseline": 0.14,
+      "best": 0.4
+    }
+  ]
+}

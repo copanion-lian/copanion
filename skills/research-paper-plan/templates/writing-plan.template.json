@@ -1,0 +1,22 @@
+{
+  "main_text": [
+    {
+      "section_number": 1,
+      "name": "Actual reader-facing main-text section title",
+      "status": "pending",
+      "description": "Describe this section's purpose, key arguments, supporting evidence and citations, planned visuals, and content/presentation check points."
+    }
+  ],
+  "appendix": [
+    {
+      "section_number": "A",
+      "name": "Actual reader-facing appendix section title",
+      "status": "pending",
+      "description": "Describe the supporting details assigned to this appendix section, their evidence and citations, planned visuals, links to the relevant main-text sections, and content/presentation check points."
+    }
+  ],
+  "overall": {
+    "status": "pending",
+    "description": "Describe manuscript-specific goals for whole-paper revision after main-text and appendix writing is completed, including consistency and cross-references between them. Any main-text or appendix section may be revised across multiple rounds until the manuscript meets the requirements and passes whole-manuscript checks."
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "benchmarks": [
+    {
+      "name": "TerminalBench 2.1",
+      "url": "https://www.tbench.ai/news/terminal-bench-2-1",
+      "dataset_url": "https://huggingface.co/datasets/harborframework/terminal-bench-2.1",
+      "rows": [
+        {"agent": "Copanion", "model": "GPT-5.4", "effort": "xhigh", "score": 79.78},
+        {"agent": "Codex CLI", "model": "GPT-5.4", "effort": "xhigh", "score": 77.30},
+        {"agent": "Terminus 2", "model": "GPT-5.4", "effort": "xhigh", "score": 54.80},
+        {"agent": "Terminus 2", "model": "GPT-5.5", "effort": "xhigh", "score": 78.00},
+        {"agent": "Codex", "model": "GPT-5.6 Terra", "effort": "max", "score": 78.40},
+        {"agent": "Claude Code", "model": "Opus 4.7", "effort": "max", "score": 68.90}
+      ]
+    },
+    {
+      "name": "JobBench", "scope": "GPT-5.4 · xhigh",
+      "url": "https://job-bench.github.io/",
+      "dataset_url": "https://huggingface.co/datasets/JobBench/job-bench",
+      "rows": [
+        {"agent": "Copanion", "model": "GPT-5.4", "effort": "xhigh", "score": 33.07},
+        {"agent": "OpenCode", "model": "GPT-5.4", "effort": "xhigh", "score": 32.20}
+      ]
+    },
+    {
+      "name": "WorkBuddy Code", "scored": 80, "total": 80,
+      "url": "https://github.com/Tencent/workbuddy-bench#overview",
+      "dataset_url": "https://huggingface.co/datasets/tencent/workbuddy-bench",
+      "rows": [
+        {"agent": "Copanion", "model": "GPT-5.5", "effort": "xhigh", "score": 78.40},
+        {"agent": "CodeBuddy Code", "model": "GPT-5.5", "effort": "xhigh", "score": 72.90},
+        {"agent": "Claude Code", "model": "GPT-5.5", "effort": "xhigh", "score": 76.63},
+        {"agent": "CodeBuddy Code", "model": "Claude Opus 4.8", "effort": "max", "score": 74.43},
+        {"agent": "CodeBuddy Code", "model": "DeepSeek V4 Pro", "effort": "max", "score": 76.82},
+        {"agent": "Claude Code", "model": "DeepSeek V4 Pro", "effort": "max", "score": 64.59}
+      ]
+    },
+    {
+      "name": "WorkBuddy Security", "scored": 60, "total": 60, "partial_timeout_scores": true,
+      "url": "https://github.com/Tencent/workbuddy-bench#overview",
+      "dataset_url": "https://huggingface.co/datasets/tencent/workbuddy-bench",
+      "rows": [
+        {"agent": "Copanion", "model": "GPT-5.5", "effort": "xhigh", "score": 64.01},
+        {"agent": "CodeBuddy Code", "model": "GPT-5.5", "effort": "xhigh", "score": 64.39},
+        {"agent": "CodeBuddy Code", "model": "DeepSeek V4 Pro", "effort": "max", "score": 62.61},
+        {"agent": "Claude Code", "model": "DeepSeek V4 Pro", "effort": "max", "score": 58.73},
+        {"agent": "CodeBuddy Code", "model": "Gemini 3.5 Flash", "effort": "high", "score": 59.37}
+      ]
+    }
+  ],
+  "reasoning": {
+    "benchmark": "SWE-bench Verified", "tasks": 500, "model": "gpt-5.4", "model_version": "2026-03-05", "scorer": "official Docker harness",
+    "url": "https://www.swebench.com/SWE-bench/",
+    "dataset_url": "https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified",
+    "rows": [
+      {"agent": "Hermes", "disabled": 48.2, "high": 79.6},
+      {"agent": "OpenClaw", "disabled": 58.4, "high": 79.2},
+      {"agent": "Copilot", "disabled": 58.8, "high": 77.2},
+      {"agent": "Copanion", "disabled": 61.8, "high": 76.8},
+      {"agent": "Codex", "disabled": 58.0, "high": 76.6},
+      {"agent": "DeerFlow", "disabled": 51.6, "high": 73.6}
+    ]
+  }
+}

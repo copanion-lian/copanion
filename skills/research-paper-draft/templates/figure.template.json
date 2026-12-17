@@ -1,0 +1,12 @@
+{
+  "template": true,
+  "figures": [
+    {
+      "id": "F1",
+      "description": "replace_with_a_description_of_the_figure_content",
+      "figure_type": "replace_with_conceptual_or_evidence",
+      "generation_method": "replace_with_imagegen_or_python",
+      "path": "Workspace-relative plotting script path under problems/<problem_id>/paper/plot/; empty string for imagegen."
+    }
+  ]
+}

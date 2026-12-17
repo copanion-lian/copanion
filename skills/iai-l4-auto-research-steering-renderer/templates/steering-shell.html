@@ -1,0 +1,39 @@
+<form id="iai-steering-form" class="iai-steering-shell" novalidate>
+  <div class="iai-steering-content report-shell shell-content-block">
+    <div class="shell-actions-heading iai-steering-content-heading">
+      <h2><span class="shell-action-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="m8 9 1.5 1.5L12 8M14 9h3M8 15h1M12 15h5"/></svg></span><span id="iai-steering-content-title">Review your options</span></h2>
+    </div>
+    <aside id="iai-steering-warnings" class="iai-steering-notice" aria-label="Limitations" hidden></aside>
+    <div id="iai-steering-fields">
+      <!-- Replace this comment with task-specific field groups or paper rows. -->
+    </div>
+    <details id="iai-steering-evidence" class="shell-evidence" hidden>
+      <summary>Evidence <span id="iai-steering-evidence-count"></span></summary>
+      <ul id="iai-steering-evidence-list"></ul>
+    </details>
+  </div>
+  <footer class="iai-steering-footer report-shell shell-actions" data-widget-controls>
+    <div class="shell-actions-heading">
+      <h2><span class="shell-action-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 7h14M5 17h14"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg></span><span id="iai-steering-feedback-title">Your feedback</span></h2>
+    </div>
+    <div class="shell-inputs">
+      <div class="iai-steering-feedback">
+        <label for="iai-steering-feedback"><span id="iai-steering-feedback-label">Additional instructions</span> <span class="iai-steering-optional">(optional)</span></label>
+        <div class="shell-composer">
+          <textarea id="iai-steering-feedback" rows="2" maxlength="2000" placeholder="Add context, request a change, or tell us what to focus on…"></textarea>
+        </div>
+      </div>
+    </div>
+    <p id="iai-steering-error" class="iai-steering-error" role="alert" tabindex="-1" hidden></p>
+    <div class="iai-steering-submit-row">
+      <button id="iai-steering-dismiss" class="iai-btn iai-btn-ghost" type="button">Dismiss</button>
+      <button id="iai-steering-submit" class="iai-btn iai-btn-primary" type="submit" disabled>Submit</button>
+    </div>
+    <p id="iai-steering-status" class="iai-steering-status" role="status" aria-live="polite">Waiting for your input</p>
+  </footer>
+</form>
+<dialog id="iai-steering-source-dialog" aria-labelledby="iai-steering-source-title">
+  <header><h2 id="iai-steering-source-title">Evidence reference</h2><button id="iai-steering-source-close" type="button">Close</button></header>
+  <pre id="iai-steering-source-reference"></pre>
+  <p id="iai-steering-source-note"></p>
+</dialog>

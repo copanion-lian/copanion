@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Copanion Interface</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #f5f5f5;
+        }
+        .container {
+            background-color: white;
+            border-radius: 10px;
+            padding: 30px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        h1 {
+            color: #333;
+            text-align: center;
+            margin-bottom: 30px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+        }
+        .brand-mark {
+            width: 36px;
+            height: 36px;
+            object-fit: contain;
+            display: block;
+        }
+        .input-section {
+            margin-bottom: 30px;
+        }
+        label {
+            display: block;
+            margin-bottom: 10px;
+            font-weight: bold;
+            color: #555;
+        }
+        textarea {
+            width: 100%;
+            padding: 15px;
+            border: 2px solid #ddd;
+            border-radius: 5px;
+            font-size: 16px;
+            resize: vertical;
+            min-height: 100px;
+            font-family: inherit;
+        }
+        textarea:focus {
+            outline: none;
+            border-color: #007bff;
+        }
+        .button-group {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 30px;
+        }
+        button {
+            background-color: #007bff;
+            color: white;
+            padding: 12px 24px;
+            border: none;
+            border-radius: 5px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: background-color 0.3s;
+        }
+        button:hover {
+            background-color: #0056b3;
+        }
+        button:disabled {
+            background-color: #ccc;
+            cursor: not-allowed;
+        }
+        .loading {
+            display: none;
+            text-align: center;
+            margin: 20px 0;
+            color: #007bff;
+        }
+        .result-section {
+            margin-top: 30px;
+        }
+        .result {
+            background-color: #f8f9fa;
+            border: 1px solid #dee2e6;
+            border-radius: 5px;
+            padding: 20px;
+            white-space: pre-wrap;
+            font-family: 'Courier New', monospace;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+        .error {
+            background-color: #f8d7da;
+            border-color: #f5c6cb;
+            color: #721c24;
+        }
+        .success {
+            background-color: #d4edda;
+            border-color: #c3e6cb;
+            color: #155724;
+        }
+        .status-info {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 20px;
+            font-size: 14px;
+            color: #666;
+        }
+        .examples {
+            margin-bottom: 20px;
+        }
+        .example-button {
+            background-color: #6c757d;
+            margin-right: 10px;
+            margin-bottom: 10px;
+            padding: 8px 16px;
+            font-size: 14px;
+        }
+        .example-button:hover {
+            background-color: #545b62;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1><img class="brand-mark" src="/chat-static/assets/logo-black.png" alt="">Copanion Interface</h1>
+        
+        <div class="status-info">
+            <span id="status">Status: <span id="statusText">Checking...</span></span>
+            <span id="toolsCount">Tools: <span id="toolsCountText">Loading...</span></span>
+        </div>
+
+        <div class="input-section">
+            <label for="taskInput">Enter your task or question:</label>
+            <div class="examples">
+                <button class="example-button" onclick="setExample('What is 2+2?')">Simple Math</button>
+                <button class="example-button" onclick="setExample('List all Python files in the current directory')">File Operations</button>
+                <button class="example-button" onclick="setExample('Search the web for latest AI news')">Web Search</button>
+                <button class="example-button" onclick="setExample('Take a screenshot of google.com')">Browser Task</button>
+            </div>
+            <textarea id="taskInput" placeholder="e.g., What is the weather today? or Search for Python tutorials online"></textarea>
+        </div>
+
+        <div class="button-group">
+            <button onclick="runTask()">Run Task</button>
+            <button onclick="clearResult()">Clear Result</button>
+            <button onclick="clearContext()">Clear Context</button>
+        </div>
+
+        <div class="loading" id="loading">
+            <p>🔄 Agent is working on your task...</p>
+        </div>
+
+        <div class="result-section">
+            <label>Result:</label>
+            <div id="result" class="result"></div>
+        </div>
+    </div>
+
+    <script>
+        // Check server status on load
+        async function checkStatus() {
+            try {
+                const response = await fetch('/health');
+                const data = await response.json();
+                document.getElementById('statusText').textContent = data.status;
+                document.getElementById('toolsCountText').textContent = data.tools_count;
+            } catch (error) {
+                document.getElementById('statusText').textContent = 'disconnected';
+                document.getElementById('toolsCountText').textContent = 'unknown';
+            }
+        }
+
+        // Set example task
+        function setExample(text) {
+            document.getElementById('taskInput').value = text;
+        }
+
+        // Run task
+        async function runTask() {
+            const taskInput = document.getElementById('taskInput');
+            const resultDiv = document.getElementById('result');
+            const loading = document.getElementById('loading');
+            
+            const task = taskInput.value.trim();
+            if (!task) {
+                alert('Please enter a task');
+                return;
+            }
+
+            // Show loading
+            loading.style.display = 'block';
+            resultDiv.textContent = '';
+            resultDiv.className = 'result';
+
+            try {
+                const response = await fetch('/run', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({ task: task })
+                });
+
+                const data = await response.json();
+                
+                if (data.success) {
+                    resultDiv.textContent = data.result || 'Task completed successfully';
+                    resultDiv.className = 'result success';
+                } else {
+                    resultDiv.textContent = data.error || 'Task failed';
+                    resultDiv.className = 'result error';
+                }
+            } catch (error) {
+                resultDiv.textContent = `Error: ${error.message}`;
+                resultDiv.className = 'result error';
+            } finally {
+                loading.style.display = 'none';
+            }
+        }
+
+        // Clear result
+        function clearResult() {
+            document.getElementById('result').textContent = '';
+            document.getElementById('result').className = 'result';
+        }
+
+        // Clear context
+        async function clearContext() {
+            try {
+                const response = await fetch('/context/clear', {
+                    method: 'POST'
+                });
+                const data = await response.json();
+                
+                if (data.success) {
+                    document.getElementById('result').textContent = 'Context cleared successfully';
+                    document.getElementById('result').className = 'result success';
+                }
+            } catch (error) {
+                document.getElementById('result').textContent = `Error: ${error.message}`;
+                document.getElementById('result').className = 'result error';
+            }
+        }
+
+        // Enter key to run task
+        document.getElementById('taskInput').addEventListener('keydown', function(event) {
+            if (event.ctrlKey && event.key === 'Enter') {
+                runTask();
+            }
+        });
+
+        // Check status on load
+        checkStatus();
+    </script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+# Auto-research skill dependencies
+# Installed automatically on first skill activation.
+
+# Figure generation (Stage 10)
+matplotlib>=3.7.0
+
+# Rendered-page validation (Paper Review and Export)
+pillow>=10.0.0
+
+# LaTeX compilation (Stage 13) - system texlive is preferred;
+# this is the conda-forge fallback used by the install helper.
+# texlive-core  # conda-only; listed here as a comment for reference

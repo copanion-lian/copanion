@@ -1,0 +1,8 @@
+{
+  "goal": "Start a new experiment using the ml-trainer-light skill to improve next-item sequential recommendation performance on all six official FLAME datasets.",
+  "baseline": "https://github.com/woo-joo/FLAME_SIGIR26, branch main, pinned commit 9e874bb0f7f462251755a57cc34596db2cadcd05. Local code: methods/flame-original/.",
+  "datasets": ["amazon-beauty", "amazon-sports", "amazon-toys", "amazon-games", "yelp", "ml-1m"],
+  "evaluation": "Official penultimate-item validation; last-item test reserved. max_len=50, retain final 53 interactions, train items[:-2]. Full catalog, official history zeroing and argsort semantics; checkpoint selection by validation NDCG@20.",
+  "setting": "There are no restrictions on the models or methods used, provided the task and experimental setting remain unchanged. Preserve next-item retrieval; do not add a second-stage reranker over a preselected top-K set.",
+  "objectives": "Report NDCG@10, HR@10, NDCG@20 and HR@20 for each dataset, seed 42. The study configuration selects NDCG@10 and HR@10 as its optimization objectives."
+}

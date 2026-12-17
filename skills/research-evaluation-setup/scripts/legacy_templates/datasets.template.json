@@ -1,0 +1,17 @@
+{
+  "template": true,
+  "datasets": [
+    {
+      "dataset_id": "D1",
+      "dataset_name": "replace_with_dataset_name",
+      "description": "Briefly describe the dataset and its role in the experiment.",
+      "references": [
+        "citation_key_or_dataset_url"
+      ],
+      "implementation_path": [
+        "Workspace-relative path to data loading/preprocessing code.",
+        "Workspace-relative path to a processed dataset file or directory."
+      ]
+    }
+  ]
+}

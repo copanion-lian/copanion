@@ -1,0 +1,13 @@
+{
+  "blocks": [
+    {
+      "order": 1,
+      "content": "Write display copy for one coherent topic from L1. Separate the takeaway, supporting points, results, qualifications, and sources with short headings and line breaks as applicable. Keep overview text and table cells brief; retain essential values, units, and source paths.",
+      "design": {
+        "format": ["Map a named content part to a specific component, such as a styled list, metric tile, comparison table, code excerpt, or callout. Repeat for the other parts; do not merely name a card wrapper."],
+        "organization": "Specify component placement, grouping, reading order, columns, and narrow-screen stacking. Describe local Evidence controls that start collapsed and expand into source lists; keep results and essential caveats visible. Include useful interaction or reduced-motion-aware transitions when appropriate.",
+        "emphasis": "Identify the primary takeaway and specify typography and spacing for named components. Follow the rendering template's palette and visual style, with readable text/background pairings in both themes. Keep qualifications and sources readable."
+      }
+    }
+  ]
+}

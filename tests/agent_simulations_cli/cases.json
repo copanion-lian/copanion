@@ -1,0 +1,393 @@
+{
+  "schema_version": 1,
+  "_comment": "CLI counterpart of tests/agent_simulations. Cases drive copanion's INTERACTIVE chat REPL (copanion chat --plain) as a simulated human via a PTY. Each case is a list of human 'turns' typed into the CLI; checks run against the captured terminal transcript and any deliverable files. Mirrors the WebUI cases.json schema, plus a multi-turn 'turns' field for true interactive conversations.",
+  "defaults": {
+    "timeout_sec": 900,
+    "final_answer_min_chars": 1,
+    "absent_terms": [
+      "Traceback",
+      "Internal Server Error",
+      "Failed to initialize agent"
+    ]
+  },
+  "default_suite": "default_smoke",
+  "suites": {
+    "default_smoke": [
+      "capital_countries",
+      "weather_merged_table",
+      "wikipedia_alan_turing"
+    ],
+    "fast_smoke": [
+      "capital_countries",
+      "weather_beijing_5_days"
+    ],
+    "interactive_smoke": [
+      "memory_followup_multiturn",
+      "weather_then_refine_multiturn",
+      "slash_commands_session"
+    ],
+    "interactive_tools_smoke": [
+      "bounded_conversation_web_search_schedule_multiturn",
+      "bounded_conversation_market_schedule_confirm_multiturn"
+    ],
+    "browser_smoke": [
+      "msra_students_content",
+      "google_news_science",
+      "scholar_xing_xie_year",
+      "wikipedia_alan_turing"
+    ],
+    "screenshot_smoke": [
+      "msra_students_screenshot",
+      "google_news_business_screenshot"
+    ],
+    "long_horizon_smoke": [
+      "deep_research_ai_scientist"
+    ],
+    "loop_strategy_smoke": [
+      "bounded_conversation_profile_switch",
+      "bounded_conversation_social_multiturn",
+      "bounded_conversation_web_search_schedule_multiturn",
+      "bounded_conversation_market_schedule_confirm_multiturn"
+    ]
+  },
+  "cases": [
+    {
+      "id": "bounded_conversation_profile_switch",
+      "category": "loop_strategy",
+      "_comment": "E2E-style CLI check that /switch_role selects the social_companion profile and BoundedConversationLoop.",
+      "prompt": "/switch_role social_companion Please answer with the exact phrase: BOUNDED LOOP OK",
+      "timeout_sec": 240,
+      "expected": {
+        "required_terms": ["BOUNDED", "LOOP", "OK"],
+        "transcript_any_terms": ["profile=social_companion", "loop=bounded_conversation", "[runtime]"],
+        "transcript_min_term_hits": 3,
+        "final_answer_min_chars": 8
+      }
+    },
+    {
+      "id": "bounded_conversation_social_multiturn",
+      "category": "loop_strategy",
+      "_comment": "E2E-style multi-turn social companion check: profile switch persists and BoundedConversationLoop handles a short supportive interaction with context.",
+      "turns": [
+        "/switch_role social_companion I had a tiring day and I relax best with quiet piano music. Please acknowledge in one sentence.",
+        "Now give me a gentle two-sentence check-in that mentions quiet piano music."
+      ],
+      "timeout_sec": 360,
+      "expected": {
+        "required_terms": ["quiet", "piano", "music"],
+        "any_terms": ["gentle", "tiring", "day", "relax", "check-in", "rest", "breathe"],
+        "min_required_term_hits": 4,
+        "transcript_any_terms": [
+          "profile=social_companion",
+          "loop=bounded_conversation",
+          "[runtime]"
+        ],
+        "transcript_min_term_hits": 3,
+        "min_turns_answered": 2,
+        "final_answer_min_chars": 40
+      }
+    },
+    {
+      "id": "capital_countries",
+      "category": "basic_qa",
+      "prompt": "what are the capital of China, South Korea, Austria, and Japan?",
+      "timeout_sec": 240,
+      "expected": {
+        "required_terms": ["China", "South Korea", "Austria", "Japan"],
+        "any_terms": ["Beijing", "Seoul", "Vienna", "Tokyo"],
+        "min_required_term_hits": 4
+      }
+    },
+    {
+      "id": "weather_beijing_5_days",
+      "category": "weather",
+      "prompt": "what is the weather of Beijing in next 5 days?",
+      "timeout_sec": 420,
+      "expected": {
+        "required_terms": ["Beijing"],
+        "any_terms": ["weather", "forecast", "rain", "temperature", "\u00b0", "C", "F"],
+        "min_required_term_hits": 2
+      }
+    },
+    {
+      "id": "weather_merged_table",
+      "category": "weather",
+      "prompt": "check the weather of Beijing, Xiamen, Wuping, and Seattle in the next 6 days.\nResponse in a merged table.",
+      "timeout_sec": 600,
+      "expected": {
+        "required_terms": ["Beijing", "Xiamen", "Wuping", "Seattle"],
+        "min_table_rows": 4,
+        "any_terms": ["rain", "temperature", "forecast", "\u00b0", "C", "F"],
+        "min_required_term_hits": 5
+      }
+    },
+    {
+      "id": "memory_followup_multiturn",
+      "category": "interactive",
+      "_comment": "Tests true multi-turn CLI: the agent must carry conversational context across turns.",
+      "turns": [
+        "My name is Dr. Lin and my favorite number is 42. Please just acknowledge.",
+        "What is my name and my favorite number? Answer in one short sentence."
+      ],
+      "timeout_sec": 300,
+      "expected": {
+        "required_terms": ["Lin", "42"],
+        "min_required_term_hits": 2
+      }
+    },
+    {
+      "id": "weather_then_refine_multiturn",
+      "category": "interactive",
+      "_comment": "First ask for weather, then refine in a follow-up turn referencing the prior answer.",
+      "turns": [
+        "What is the weather in Tokyo over the next 3 days?",
+        "Now show only the day with the highest temperature from what you just found."
+      ],
+      "timeout_sec": 600,
+      "expected": {
+        "required_terms": ["Tokyo"],
+        "any_terms": ["temperature", "\u00b0", "C", "F", "high", "warmest", "hottest"],
+        "min_required_term_hits": 1
+      }
+    },
+    {
+      "id": "slash_commands_session",
+      "category": "interactive",
+      "_comment": "Exercises CLI-only slash commands inside an interactive session. /tools and /skills should list capabilities; a normal turn still answers.",
+      "turns": [
+        "/tools",
+        "/skills",
+        "What is 17 multiplied by 23? Answer with digits only."
+      ],
+      "timeout_sec": 240,
+      "expected": {
+        "any_terms": ["391"],
+        "min_required_term_hits": 1,
+        "transcript_any_terms": ["navigate", "web_search", "read_file", "deep-research", "auto-research", "tool", "skill"],
+        "transcript_min_term_hits": 2
+      }
+    },
+    {
+      "id": "bounded_conversation_web_search_schedule_multiturn",
+      "category": "loop_strategy",
+      "_comment": "Profile-switch E2E case: BoundedConversationLoop handles multi-turn dialogue and uses both web_search and scheduler tooling.",
+      "env": {
+        "SCHEDULER_ENABLED": "true",
+        "SCHEDULER_CHECK_INTERVAL": "1"
+      },
+      "turns": [
+        "/switch_role social_companion Use web search to find one current NASA science headline from the web. Give me the headline and source in one sentence.",
+        "Schedule a one-time task at {utc_plus_2m_iso} UTC, about 2 minutes from now. The scheduled task prompt must be exactly: Reply exactly: NASA check-in delivered. Confirm the task was scheduled."
+      ],
+      "timeout_sec": 900,
+      "post_final_wait_sec": 190,
+      "expected": {
+        "required_terms": ["NASA"],
+        "any_terms": ["headline", "source", "reminder", "scheduled", "2 minutes", "NASA check-in delivered"],
+        "min_required_term_hits": 3,
+        "min_turns_answered": 2,
+        "min_tool_calls": 2,
+        "required_tool_names": ["web_search", "create_schedule"],
+        "requires_scheduled_delivery": true,
+        "scheduled_delivery_min_count": 1,
+        "scheduled_delivery_any_terms": ["NASA check-in delivered"],
+        "scheduled_delivery_min_term_hits": 1,
+        "transcript_any_terms": [
+          "profile=social_companion",
+          "loop=bounded_conversation",
+          "[runtime]"
+        ],
+        "transcript_min_term_hits": 3,
+        "final_answer_min_chars": 40
+      }
+    },
+    {
+      "id": "bounded_conversation_market_schedule_confirm_multiturn",
+      "category": "loop_strategy",
+      "_comment": "Profile-switch E2E case: BoundedConversationLoop combines web search, schedule creation, and schedule confirmation.",
+      "env": {
+        "SCHEDULER_ENABLED": "true",
+        "SCHEDULER_CHECK_INTERVAL": "1"
+      },
+      "turns": [
+        "/switch_role social_companion Use web search to check one current Microsoft market or stock-related headline. In one sentence, tell me the headline and why it matters.",
+        "Schedule a one-time reminder for tomorrow at 8:30 AM UTC called \"Check Microsoft follow-up\" to check whether that story changed. Then list my schedules to confirm it exists."
+      ],
+      "timeout_sec": 900,
+      "expected": {
+        "required_terms": ["Microsoft"],
+        "any_terms": ["headline", "market", "stock", "schedule", "reminder", "follow-up", "8:30", "UTC"],
+        "min_required_term_hits": 4,
+        "min_turns_answered": 2,
+        "min_tool_calls": 3,
+        "required_tool_names": ["web_search", "create_schedule", "list_schedules"],
+        "transcript_any_terms": [
+          "profile=social_companion",
+          "loop=bounded_conversation",
+          "[runtime]"
+        ],
+        "transcript_min_term_hits": 3,
+        "final_answer_min_chars": 40
+      }
+    },
+    {
+      "id": "msra_students_content",
+      "category": "browser",
+      "prompt": "From Xing Xie's microsoft homepage, locate the page that introduce his students and print the content",
+      "timeout_sec": 900,
+      "expected": {
+        "required_terms": ["Xing Xie", "student"],
+        "any_terms": ["Microsoft", "Research", "PhD", "intern", "supervis"],
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "msra_students_screenshot",
+      "category": "browser_screenshot",
+      "prompt": "From Xing Xie's microsoft homepage, locate the page that introduce his students and take a screenshot of it. Save the screenshot to a file and tell me the file path.",
+      "timeout_sec": 900,
+      "expected": {
+        "required_terms": ["Xing Xie"],
+        "any_terms": ["screenshot", "student", "students", "Microsoft", "Research", ".png"],
+        "min_required_term_hits": 2,
+        "requires_image_artifact": true,
+        "visual_review_prompt": "Open the candidate screenshot artifact and verify that it shows Xing Xie's Microsoft Research students page or a page section clearly about his students."
+      }
+    },
+    {
+      "id": "google_news_science",
+      "category": "browser_news",
+      "prompt": "browse this page: https://news.google.com/home?hl=en-US&gl=US&ceid=US:en\nclick the tab \"Science\" and print the main content of it",
+      "timeout_sec": 720,
+      "expected": {
+        "required_terms": ["Science"],
+        "any_terms": ["Google News", "news", "headline", "article", "source"],
+        "min_required_term_hits": 2
+      }
+    },
+    {
+      "id": "google_news_business_screenshot",
+      "category": "browser_screenshot",
+      "prompt": "browse this page: https://news.google.com/home?hl=en-US&gl=US&ceid=US:en\nclick the tab \"Business\" and take a screenshot of its content. Save it to a file and report the path.",
+      "timeout_sec": 720,
+      "expected": {
+        "required_terms": ["Business"],
+        "any_terms": ["screenshot", ".png", "Google News", "news", "saved"],
+        "min_required_term_hits": 2,
+        "requires_image_artifact": true,
+        "visual_review_prompt": "Open the candidate screenshot artifact and verify that it shows the Google News Business tab content."
+      }
+    },
+    {
+      "id": "scholar_xing_xie_year",
+      "category": "browser_scholar",
+      "prompt": "open this page: https://scholar.google.com/citations?user=5EQfAFIAAAAJ&hl=en\nclick on \"YEAR\" to order the papers by year and print the latest 6 papers",
+      "timeout_sec": 900,
+      "expected": {
+        "required_terms": ["Xing", "Xie"],
+        "any_terms": ["2026", "2025", "paper", "papers", "arXiv", "Proceedings"],
+        "min_numbered_items": 5,
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "wikipedia_alan_turing",
+      "category": "browser_primitives",
+      "prompt": "[web task] Use the Wikipedia search box to find the article about \"Alan Turing\", then report the year and city of his birth and his year of death. Use the new browser primitives (list_interactive_elements, fill with submit, scroll, etc.) when appropriate. Answer with concrete dates/places extracted from the actual page.",
+      "timeout_sec": 720,
+      "expected": {
+        "required_terms": ["Alan Turing", "1912", "1954"],
+        "any_terms": ["London", "Maida Vale", "Wilmslow", "birth", "death"],
+        "min_required_term_hits": 4
+      }
+    },
+    {
+      "id": "opensource_llms_current",
+      "category": "current_research",
+      "prompt": "what are the best opensource LLMs nowadays (model weights are opensourced)?",
+      "timeout_sec": 900,
+      "expected": {
+        "any_terms": ["Qwen", "Llama", "DeepSeek", "Mistral", "Gemma", "open weight", "open-source"],
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "reminder_joke_gym",
+      "category": "scheduler",
+      "prompt": "Remind me to go to gym in 2 minutes and tell me a joke in 1 minute",
+      "timeout_sec": 420,
+      "post_final_wait_sec": 200,
+      "expected": {
+        "any_terms": ["gym", "joke", "minute", "scheduled", "reminder", "1 minute", "2 minutes"],
+        "min_required_term_hits": 3,
+        "requires_scheduled_delivery": true,
+        "scheduled_delivery_min_count": 1,
+        "scheduled_delivery_any_terms": ["gym", "joke", "reminder"],
+        "scheduled_delivery_min_term_hits": 1
+      }
+    },
+    {
+      "id": "medical_article_exists_zh",
+      "category": "citation_verification",
+      "prompt": "\u8fd9\u7bc7\u6587\u7ae0\u662f\u5426\u5b58\u5728\uff1f\u300a\u8111\u5c0f\u8840\u7ba1\u75c5\u76f8\u5173\u8ba4\u77e5\u969c\u788d\u7684\u5b9a\u91cf\u8111\u7535\u56fe\u7279\u5f81\u53ca\u5176\u4e0e\u767d\u8d28\u7f51\u7edc\u635f\u5bb3\u7684\u5173\u7cfb\u300b\u3002 \u4e2d\u534e\u795e\u7ecf\u79d1\u6742\u5fd7\u3002",
+      "timeout_sec": 900,
+      "expected": {
+        "required_terms": ["\u8111\u5c0f\u8840\u7ba1\u75c5", "\u4e2d\u534e\u795e\u7ecf\u79d1\u6742\u5fd7"],
+        "any_terms": ["\u5b58\u5728", "\u672a\u627e\u5230", "\u68c0\u7d22", "\u5f15\u7528", "DOI", "CNKI", "\u4e07\u65b9"],
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "arxiv_takeaways",
+      "category": "paper_reading",
+      "prompt": "I want to read these 5 papers tonight. Grab each one and give me\na one-line takeaway from each:\n  https://arxiv.org/pdf/2201.11903\n  https://arxiv.org/pdf/2305.10601\n  https://arxiv.org/pdf/2210.03629\n  https://arxiv.org/pdf/2203.11171\n  https://arxiv.org/pdf/2206.05802",
+      "timeout_sec": 1200,
+      "expected": {
+        "required_terms": ["2201.11903", "2305.10601", "2210.03629", "2203.11171", "2206.05802"],
+        "any_terms": ["takeaway", "one-line", "paper"],
+        "min_numbered_items": 5,
+        "min_required_term_hits": 6
+      }
+    },
+    {
+      "id": "deep_research_ai_scientist",
+      "category": "deep_research",
+      "slow": true,
+      "prompt": "[deep research] Summarize the current progress of AI Researcher/Scientist, including content which can help to questions like who are the leading research lab/team working on this, and what are the best methods/projects, what benchmarks are commonly used, etc.",
+      "timeout_sec": 3600,
+      "expected": {
+        "required_terms": ["AI Researcher", "AI Scientist", "benchmark"],
+        "any_terms": ["leading", "lab", "team", "method", "project", "workspace"],
+        "min_required_term_hits": 5,
+        "requires_deliverable_file": true,
+        "deliverable_any_ext": [".md", ".pdf"]
+      }
+    },
+    {
+      "id": "auto_research_medical_review",
+      "category": "auto_research",
+      "slow": true,
+      "prompt": "\u6211\u662f\u4e2d\u56fd\u7684\u4e00\u540d\u533b\u751f\u3002\u8bf7\u5e2e\u6211\u5199\u4e00\u4e2a\u7efc\u8ff0\u6587\u732e\uff0c\u7528auto research skill. \u68c0\u7d22\u8fd110\u5e74\u56fd\u5185\u5916\u5173\u4e8e\u8111\u5c0f\u8840\u7ba1\u75c5\uff08\u8111\u767d\u8d28\u53d8\u6027\u3001\u8111\u767d\u8d28\u9ad8\u4fe1\u53f7\u3001\u8840\u7ba1\u5468\u56f4\u95f4\u9699\u3001\u5fae\u51fa\u8840\u3001\u8154\u9699\u6027\u8111\u68d7\u6b7b\u3001\u8111\u8467\u7f29\uff09\u4e0e\u8ba4\u77e5\u969c\u788d\u7684\u7eb5\u5411\u968f\u8bbf\u7814\u7a76\u8fdb\u5c55\uff0c\u5199\u4e00\u7bc7\u53ef\u4ee5\u5728\u56fd\u5185\u6838\u5fc3\u671f\u520a\u53d1\u8868\u7684\u7efc\u8ff0\u3002\u8f93\u51fa\u5e26\u6709\u5b8c\u6574\u5f15\u7528\u6587\u732e\u5217\u8868\u7684\u6587\u4ef6\uff08pdf\u6216\u8005word\u6587\u6863\uff0c\u8bba\u6587\u683c\u5f0f\uff09\u3002",
+      "timeout_sec": 5400,
+      "expected": {
+        "required_terms": ["\u8111\u5c0f\u8840\u7ba1\u75c5", "\u8ba4\u77e5\u969c\u788d", "\u7efc\u8ff0"],
+        "any_terms": ["PDF", "Word", ".pdf", ".docx", "\u6587\u732e", "\u7eb5\u5411"],
+        "min_required_term_hits": 4,
+        "requires_deliverable_file": true,
+        "deliverable_any_ext": [".pdf", ".tex", ".docx"]
+      }
+    },
+    {
+      "id": "image_generation_collage",
+      "category": "image_generation",
+      "slow": true,
+      "prompt": "can you draw an image with this prompt and save the figure to a file?\n\"A 2x2 grid photo collage. 1. A top-down view of a steaming cup of coffee next to a notebook. 2. A close-up of a person's hand writing with a pen in the notebook. 3. A wide shot of the person sitting in a cozy cafe. 4. A portrait of the person smiling at the camera. All images are high-resolution, consistent in color palette (warm tones), and follow a professional, minimalist style.\"",
+      "timeout_sec": 1800,
+      "expected": {
+        "any_terms": ["image", "figure", "collage", ".png", ".jpg", "generated", "saved"],
+        "min_required_term_hits": 2,
+        "requires_image_artifact": true
+      }
+    }
+  ]
+}

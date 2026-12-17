@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en-US" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="google" content="notranslate">
+  <meta name="description" content="Explore methods, hypotheses, parent relationships, and experiment results.">
+  <title>__TITLE__</title>
+  <style>/*__STYLES__*/</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="study-toolbar"><div><h1>__TITLE__</h1><p>__SCOPE__</p></div><button class="plain-button" id="about">Data &amp; methodology ↗</button></header>
+  <section id="live-controls" class="live-controls" hidden aria-label="Live source controls">
+    <label>Comparison &amp; metric <select id="metric-select" aria-label="Comparison and metric"></select></label>
+    <button id="live-latest" class="soft-button">Following latest</button>
+    <div class="live-freshness"><span id="live-updated">Waiting for records</span><span id="live-connection" role="status">Connecting…</span></div>
+    <p id="live-warning" role="status"></p>
+  </section>
+
+  <main class="workspace">
+    <section class="explorer" aria-label="Exploration tree and playback controls">
+      <div class="statbar">
+        <div class="stat"><span>Visible records</span><strong id="stat-nodes">—</strong></div>
+        <div class="stat"><span>Comparable results</span><strong id="stat-results">—</strong></div>
+        <div class="stat"><span>Best so far <i data-metric>__SHORT_METRIC__</i></span><strong id="stat-best">—</strong></div>
+        <div class="stat stat-gain"><span>vs own baseline</span><strong id="stat-gain">—</strong></div>
+      </div>
+
+      <div class="tree-stage" id="stage">
+        <div class="stage-top"><div><span class="stage-label">METHOD LINEAGE</span><div class="stage-status" id="stage-status">Full trajectory</div></div><div class="stage-actions"><button id="highlight" class="soft-button" aria-pressed="true">Best paths</button><button id="locate-best" class="icon-button" aria-label="Locate the current best method" title="Locate current best">◎</button><button id="fullscreen" class="icon-button" aria-label="Explore fullscreen" title="Explore fullscreen">⛶</button></div></div>
+        <svg id="tree" role="img" aria-labelledby="tree-title tree-desc"><title id="tree-title">__AGENT__ method exploration tree</title><desc id="tree-desc">Verified method relationships, arranged left to right. Nodes appear at their recorded proposal or evidence times; scores appear when complete results return. Pan, zoom, or select any node.</desc><defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0 L8 4 L0 8" fill="context-stroke"/></marker></defs><g id="world"><g id="edges"></g><g id="nodes"></g></g><g id="node-labels" aria-hidden="true"></g></svg>
+        <div class="floating-event" id="floating-event"><span class="event-glyph">✦</span><div><span id="event-kicker">Exploration archive loaded</span><b id="event-title">268 records. One research tree.</b></div></div>
+        <div class="map-inset" aria-hidden="true"><svg id="minimap" viewBox="-160 -160 5720 2920"><g id="mini-nodes"></g><rect id="mini-viewport"/></svg><span>Overview</span></div>
+        <div class="view-controls"><button id="zoom-out" aria-label="Zoom out">−</button><span id="zoom-readout">100%</span><button id="zoom-in" aria-label="Zoom in">＋</button><button id="fit" aria-label="Show all visible nodes">Fit view</button></div>
+        <div class="stage-hint">Drag to pan · Scroll to zoom · Click to inspect</div>
+      </div>
+
+      <div class="legend"><label class="reuse-control"><input id="reuse" type="checkbox" __REUSE_DISABLED__>Reuse links (__REUSE_COUNT__)</label><span><i class="legend-node mint"></i>Ever best</span><span><i class="legend-node"></i>Other records</span><span><i class="legend-node dashed"></i>Withdrawn / excluded</span><span class="legend-edge"><i></i>Method parent</span><span class="legend-edge secondary"><i></i>Recorded source relationship</span></div>
+
+      <section class="transport" aria-label="Timeline replay">
+        <div class="transport-head"><div class="transport-buttons"><button id="play" class="play-button"><span id="play-symbol">▶</span><span id="play-text">Replay growth</span></button><button id="previous" class="icon-button" aria-label="Previous event">‹</button><button id="next" class="icon-button" aria-label="Next event">›</button></div><div class="time-label"><b id="current-date">—</b><span id="event-index">—</span></div><div class="play-options"><label for="speed" class="sr-only">Playback speed</label><select id="speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select><label class="follow-label"><input id="follow" type="checkbox" checked>Follow growth</label></div></div>
+        <div class="scrubber-wrap"><div id="timeline-marks" aria-hidden="true"></div><input id="timeline" type="range" min="0" max="100" value="100" aria-label="Exploration progress"></div>
+        <div class="timeline-labels"><span id="date-start">—</span><span>Evidence events · Waiting time compressed</span><span id="date-end">—</span></div>
+        <div class="milestone-controls"><button class="plain-button" id="previous-record">← Previous best</button><span><i class="tiny-diamond"></i><b id="record-count">23</b> improvements · <span id="tie-count">8</span> ties</span><button class="plain-button" id="next-record">Next best →</button></div>
+      </section>
+    </section>
+
+    <aside class="inspector" aria-label="Method details">
+      <div class="inspector-head"><span class="eyebrow">METHOD DETAILS</span><span class="live-state" id="inspector-state">Node details</span></div>
+      <form class="search" id="search-form"><span aria-hidden="true">⌕</span><input id="search" type="search" autocomplete="off" placeholder="Search an ID or method keyword" aria-label="Search methods"><button type="submit" aria-label="Search">↵</button></form>
+      <div id="search-results" class="search-results" hidden></div>
+      <div class="method-top"><span class="method-id" id="detail-id">—</span><span id="detail-badge" class="badge">Historical best</span></div>
+      <h2 id="detail-name">—</h2>
+      <div class="method-score"><div><span>Latest observed score · <i data-metric>__SHORT_METRIC__</i></span><strong id="detail-score">—</strong></div><span id="detail-gain" class="gain-pill">—</span></div>
+      <div class="parent-row"><span id="parent-label">Method parent</span><button id="parent-link" class="parent-link">—</button></div>
+      <dl class="method-meta"><div><dt>Proposed</dt><dd id="detail-proposed">—</dd></div><div><dt>Complete result</dt><dd id="detail-completed">—</dd></div><div><dt>Snapshot status</dt><dd id="detail-status">—</dd></div></dl>
+      <details class="evidence-detail"><summary>Hypothesis & implementation <span>＋</span></summary><h3>Original hypothesis</h3><p id="detail-hypothesis"></p><h3>Intervention</h3><p id="detail-description"></p><p id="detail-issues" class="issue-text"></p></details>
+      <details class="evidence-detail"><summary>Relationship evidence <span>＋</span></summary><p id="detail-relation"></p><code id="detail-source"></code></details>
+      <div class="performance"><div class="section-heading"><h3>Performance progression</h3><span data-metric>__SHORT_METRIC__</span></div><svg id="sparkline" viewBox="0 0 520 470" role="img" aria-label="Best observed performance using results available at this event"></svg><div class="spark-caption"><span><i></i>Result</span><span class="baseline-caption"><i></i>Baseline</span><span class="green-caption"><i></i>Best observed</span></div><p class="chart-note" id="chart-note"></p></div>
+      <div class="recent-section"><div class="section-heading"><h3>Recent events</h3><span id="event-kind">EVENT LOG</span></div><ol id="recent-events"></ol></div>
+      <button id="go-end" class="end-button">View the full exploration <span>↗</span></button>
+    </aside>
+  </main>
+  <footer class="page-footer"><span>__DATASETS__</span><span>Historical snapshot · __CUTOFF__ · UTC+8</span></footer>
+</div>
+__DIALOG__
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script id="replay-data" type="application/json">__REPLAY_DATA__</script>
+<script>/*__APP__*/</script>
+</body>
+</html>

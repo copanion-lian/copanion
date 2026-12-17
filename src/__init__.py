@@ -1,0 +1,1 @@
+"""Copanion source package."""

@@ -1,0 +1,7 @@
+{
+  "template": true,
+  "planned_stages": [
+    "List the canonical stage skill names required for this task in canonical order, starting with research-topic-init."
+  ],
+  "rationale": "Explain why the selected stages are necessary and sufficient for the user's requested outcome, including material differences from the recommended workflow."
+}

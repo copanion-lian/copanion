@@ -1,0 +1,11 @@
+{
+  "template": true,
+  "experiments": [
+    {
+      "experiment_id": "E1",
+      "experiment_type": "main|ablation|analysis",
+      "experiment_name": "replace_with_experiment_name",
+      "status": "pending"
+    }
+  ]
+}

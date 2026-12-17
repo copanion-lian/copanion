@@ -1,0 +1,37 @@
+{
+  "template": true,
+  "experiment_id": "E1",
+  "methods": [
+    {
+      "method_id": "M1",
+      "role": "baseline | proposed | variant",
+      "selected_results": {
+        "D1": {
+          "METRIC1": [
+            0.81,
+            0.83,
+            0.82
+          ],
+          "METRIC2": [
+            0.72,
+            0.74,
+            0.73
+          ]
+        },
+        "D2": {
+          "METRIC3": [
+            0.91,
+            0.92,
+            0.9
+          ]
+        }
+      },
+      "run_info": {
+        "evaluation_git_commit": "replace_with_full_evaluation_commit",
+        "evaluation_type": "full",
+        "method_git_commit": "replace_with_full_method_commit",
+        "selected_run": "Workspace-relative path to the selected run output directory."
+      }
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+The current debugging repo is ~/projects/agents/copanion
+Please run tests/agent_simulations/README.md with all_cases=true and diagnose the result.

@@ -1,0 +1,16 @@
+{
+  "goal": "Improve the model on the supplied prediction task under the user's evaluation protocol",
+  "task_contract": {"target": "supplied prediction target", "allowed_data": "user-provided files only", "evaluation": "provided split and scorer"},
+  "datasets": {
+    "dataset": {
+      "search": {"description": "user-provided training and evaluation split", "files": {"train": "data/train.json", "evaluation": "data/evaluation.json"}}
+    }
+  },
+  "seeds": [0],
+  "objectives": {"quality": "higher"},
+  "scoring": {
+    "files": ["eval/score.py"],
+    "command": ["{python}", "{scoring}/eval/score.py", "--output", "{output}", "--evaluation", "{data:evaluation}", "--metrics", "{metrics}"],
+    "semantics": {"quality": "the user's required quality metric computed by the supplied scorer"}
+  }
+}

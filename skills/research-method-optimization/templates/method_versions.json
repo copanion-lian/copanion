@@ -1,0 +1,35 @@
+{
+  "template": true,
+  "method_id": "M1",
+  "method_name": "replace_with_method_name",
+  "selected_version_id": null,
+  "versions": [
+    {
+      "version_id": "M1-V1",
+      "parent_version_id": null,
+      "description": "Briefly state the method change or reproduction issue addressed.",
+      "implementation": "problems/<problem_id>/experiments/<experiment_id>/methods/M1/versions/M1-V1.md",
+      "result": {
+        "evaluation_type": "iteration|full",
+        "git_commit": null,
+        "performance": [
+          {
+            "dataset_id": "DS1",
+            "metric_id": "METRIC1",
+            "value": [0.82]
+          }
+        ],
+        "evidence": {
+          "inference_outputs": ["runs/<run_id>/predictions.npy"],
+          "metric_computation_code": ["code/metrics.py"],
+          "model_parameters": ["runs/<run_id>/model.pt"],
+          "inference_code": ["code/inference.py"],
+          "inference_data": ["data/test.json"],
+          "training_data": ["data/train.json"],
+          "training_code": ["code/train.py"]
+        },
+        "conclusion": "State what was learned, any limitation or failure, and the next decision."
+      }
+    }
+  ]
+}

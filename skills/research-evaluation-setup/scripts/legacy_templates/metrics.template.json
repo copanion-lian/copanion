@@ -1,0 +1,21 @@
+{
+  "template": true,
+  "metrics": [
+    {
+      "metric_id": "METRIC1",
+      "metric_name": "replace_with_metric_name",
+      "direction": "higher",
+      "search_objective": true,
+      "range": [
+        null,
+        null
+      ],
+      "references": [
+        "citation_key_for_baseline_using_this_metric_or_the_metric_definition_paper"
+      ],
+      "implementation_path": [
+        "Workspace-relative path to scoring code or required metric resources."
+      ]
+    }
+  ]
+}

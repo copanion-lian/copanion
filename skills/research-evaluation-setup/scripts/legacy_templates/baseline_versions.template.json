@@ -1,0 +1,42 @@
+{
+  "template": true,
+  "method_id": "M2",
+  "method_name": "replace_with_baseline_name",
+  "current_version_id": "M2-V1",
+  "selected_version_id": null,
+  "versions": [
+    {
+      "version_id": "M2-V1",
+      "parent_version_id": null,
+      "version_git_commit": "replace_with_full_version_commit",
+      "version_description": "Describe the initial reproduction or the implementation/configuration issue repaired in this version.",
+      "version_path": "problems/<problem_id>/experiments/<experiment_id>/baselines/M2/versions/M2-V1/",
+      "version_evaluation": {
+        "run_id": "R001",
+        "evaluation_type": "iteration|full",
+        "evaluation_time": "2026-10-12T09:30:00Z",
+        "evaluation_result": {
+          "D1": {
+            "METRIC1": [
+              0.81,
+              0.83,
+              0.82
+            ],
+            "METRIC2": [
+              0.72,
+              0.74,
+              0.73
+            ]
+          },
+          "D2": {
+            "METRIC3": [
+              0.91,
+              0.92,
+              0.9
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "template": true,
+  "method_id": "M2",
+  "version_id": "M2-V1",
+  "parent_version_id": null,
+  "version_git_commit": "replace_with_full_version_commit",
+  "selected_run": "R001",
+  "runs": [
+    {
+      "run_id": "R001",
+      "evaluation_git_commit": "replace_with_full_evaluation_commit",
+      "evaluation_type": "iteration|full",
+      "evaluation_time": "2026-10-12T09:30:00Z",
+      "evaluation_result": {
+        "D1": {
+          "METRIC1": [
+            0.81,
+            0.83,
+            0.82
+          ],
+          "METRIC2": [
+            0.72,
+            0.74,
+            0.73
+          ],
+          "evidence": [
+            "problems/<problem_id>/runs/<experiment_id>/baselines/M2/M2-V1/iteration/R001/D1/repeat_1/",
+            "problems/<problem_id>/runs/<experiment_id>/baselines/M2/M2-V1/iteration/R001/D1/repeat_2/",
+            "problems/<problem_id>/runs/<experiment_id>/baselines/M2/M2-V1/iteration/R001/D1/repeat_3/"
+          ]
+        },
+        "D2": {
+          "METRIC3": [
+            0.91,
+            0.92,
+            0.9
+          ],
+          "evidence": [
+            "problems/<problem_id>/runs/<experiment_id>/baselines/M2/M2-V1/iteration/R001/D2/repeat_1/",
+            "problems/<problem_id>/runs/<experiment_id>/baselines/M2/M2-V1/iteration/R001/D2/repeat_2/",
+            "problems/<problem_id>/runs/<experiment_id>/baselines/M2/M2-V1/iteration/R001/D2/repeat_3/"
+          ]
+        }
+      }
+    }
+  ]
+}

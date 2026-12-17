@@ -1,0 +1,17 @@
+{
+  "template": true,
+  "methods": [
+    {
+      "method_id": "M1",
+      "method_name": "replace_with_baseline_name",
+      "role": "baseline",
+      "status": "pending",
+      "description": "Briefly describe the baseline.",
+      "references": "registered_paper_id_or_source_url",
+      "document_path": "Workspace-relative path to the method implementation description Markdown.",
+      "implementation_path": [
+        "Workspace-relative path to core method code or a training/inference directory."
+      ]
+    }
+  ]
+}

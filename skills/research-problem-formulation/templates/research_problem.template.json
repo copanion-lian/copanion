@@ -1,0 +1,12 @@
+{
+  "problems": [
+    {
+      "id": "D1",
+      "description": "replace_with_research_problem_summary",
+      "problem_path": "problems/D1/idea/problem.md",
+      "survey_path": null,
+      "review_path": null,
+      "status": "pending"
+    }
+  ]
+}

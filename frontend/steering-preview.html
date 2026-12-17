@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Steering · Design preview</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;background:#f4f6f5;color:#19261f;font:14px/1.5 system-ui,sans-serif}
+    header{max-width:1000px;margin:36px auto 24px;padding:0 24px}h1{font-size:25px;letter-spacing:-.04em;margin:0 0 6px;font-weight:600}header p{font-size:13px;color:#65716a;margin:0}
+    nav{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-top:24px;flex-wrap:wrap}.group{display:flex;gap:5px;align-items:center}
+    button{font:inherit;font-size:12px;cursor:pointer;border:1px solid #dce3de;background:transparent;color:inherit;padding:7px 12px;border-radius:8px}button[aria-pressed=true]{background:#fff;border-color:#b3c6bb;box-shadow:0 1px 3px #00000008}button:hover{border-color:#18734c}
+    main{max-width:1000px;margin:auto;padding:0 24px 48px}.canvas{max-width:760px;margin:0 auto;transition:max-width .2s}iframe{border:0;width:100%;display:block;height:740px;min-height:0;background:transparent}footer{max-width:760px;margin:18px auto 0;color:#65716a;font-size:12px}.dot{display:inline-block;width:6px;height:6px;background:#18734c;border-radius:50%;margin-right:6px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;border:1px solid #dce3de;padding:16px;border-radius:10px;font-size:12px}
+    body.dark{background:#080b09;color:#edf3ef}body.dark header p,body.dark footer{color:#94a39a}body.dark button{border-color:#303a34}body.dark button[aria-pressed=true],body.dark pre{background:#151c18;color:#edf3ef;border-color:#476552}
+    @media(max-width:600px){header{margin-top:24px}header,main{padding-left:12px;padding-right:12px}.group{flex-wrap:wrap}}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Steering / design preview</h1>
+    <p>Shared shell, live styles. Example content is for preview only.</p>
+    <nav>
+      <div class="group" id="kinds"><button data-kind="scope">Scope form</button><button data-kind="evidence">Literature review</button></div>
+      <div class="group"><button id="theme">Dark mode</button><button id="width">Mobile width</button><button id="reset">Reset form</button></div>
+    </nav>
+  </header>
+  <main>
+    <div class="canvas"><iframe id="preview" title="Interactive steering preview"></iframe></div>
+    <footer><span class="dot"></span><span id="status">Loading template…</span><p>Submit previews its JSON response below. It does not send a research decision.</p><pre id="result" hidden></pre></footer>
+  </main>
+  <script>
+    const frame=document.getElementById('preview');
+    let kind=location.pathname==='/evidence'?'evidence':'scope', theme='light', mobile=false, data, revision='', loading=false;
+    function render(){
+      if(!data || !frame.contentWindow.renderPreview) return;
+      frame.contentWindow.renderPreview(data.widgets[kind],theme);
+      document.querySelectorAll('[data-kind]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.kind===kind));
+      document.getElementById('result').hidden=true;
+    }
+    frame.onload=render;
+    async function refresh(){
+      if(loading)return;loading=true;
+      try{
+        const response=await fetch('/preview-data',{cache:'no-store'});
+        if(!response.ok)throw new Error('Preview unavailable');
+        const next=await response.json();
+        if(next.revision!==revision){data=next;revision=next.revision;frame.src='/host?revision='+revision;document.getElementById('status').textContent='Live · source changes refresh automatically';}
+      }catch(error){document.getElementById('status').textContent='Reconnecting to preview server…';}
+      finally{loading=false;}
+    }
+    document.getElementById('kinds').onclick=e=>{if(!e.target.dataset.kind)return;kind=e.target.dataset.kind;history.replaceState(null,'','/'+kind);render();};
+    document.getElementById('theme').onclick=e=>{theme=theme==='light'?'dark':'light';document.body.classList.toggle('dark',theme==='dark');e.target.textContent=theme==='light'?'Dark mode':'Light mode';render();};
+    document.getElementById('width').onclick=e=>{mobile=!mobile;document.querySelector('.canvas').style.maxWidth=mobile?'390px':'760px';e.target.textContent=mobile?'Desktop width':'Mobile width';};
+    document.getElementById('reset').onclick=render;
+    window.addEventListener('message',e=>{
+      if(e.origin!==location.origin || e.source!==frame.contentWindow)return;
+      if(e.data.type==='preview-height')frame.style.height=Math.max(300,e.data.height)+'px';
+      if(e.data.type==='preview-return'){const out=document.getElementById('result');out.textContent=JSON.stringify(e.data.result,null,2);out.hidden=false;}
+    });
+    refresh();setInterval(refresh,1500);
+  </script>
+</body>
+</html>

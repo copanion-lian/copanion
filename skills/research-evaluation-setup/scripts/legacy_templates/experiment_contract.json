@@ -1,0 +1,41 @@
+{
+  "template": true,
+  "experiment_id": "E1",
+  "experiment_type": "main|ablation|analysis",
+  "experiment_name": "replace_with_experiment_name",
+  "description": "Describe the purpose of this experiment and the research question it aims to answer.",
+  "methods": [
+    {
+      "method_id": "M1",
+      "method_name": "replace_with_proposed_method_name"
+    },
+    {
+      "method_id": "M2",
+      "method_name": "replace_with_baseline_name"
+    }
+  ],
+  "datasets": [
+    {
+      "dataset_id": "D1",
+      "dataset_name": "replace_with_dataset_name",
+      "metrics": [
+        {
+          "metric_id": "METRIC1",
+          "metric_name": "replace_with_metric_name"
+        }
+      ]
+    }
+  ],
+  "configuration": {
+    "full": {
+      "device": "cuda|cpu",
+      "repitition_time": 3,
+      "data_scale": "Describe the complete evaluation split and sample count for each dataset used in full testing. Use the full designated evaluation split, not a combination of training and test data."
+    }
+  },
+  "implementation": {
+    "status": "pending",
+    "evaluation_git_commit": null,
+    "implementation_paths": []
+  }
+}

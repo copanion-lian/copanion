@@ -1,0 +1,78 @@
+{
+  "template": true,
+  "experiment_id": "E1",
+  "experiment_type": "main|ablation|analysis",
+  "experiment_name": "replace_with_experiment_name",
+  "description": "State the research question and experiment objective.",
+  "protocol": {
+    "datasets": [
+      {
+        "dataset_id": "DS1",
+        "evaluation": ["METRIC1"]
+      }
+    ],
+    "configuration": {
+      "iteration": {
+        "data": "Specify train/validation/test splits, sample counts, preprocessing and sampling.",
+        "execution": "Specify training/inference settings or reference exact versioned configurations.",
+        "evaluation": "Specify selection, repetitions, seeds, scoring and aggregation."
+      },
+      "full": {
+        "data": "Specify train/validation/test splits, sample counts, preprocessing and sampling.",
+        "execution": "Specify training/inference settings or reference exact versioned configurations.",
+        "evaluation": "Specify selection, repetitions, seeds, scoring and aggregation."
+      }
+    },
+    "methods": ["M1"],
+    "registration": {
+      "datasets": [
+        {
+          "dataset_id": "DS1",
+          "dataset_name": "replace_with_dataset_name",
+          "source_ref": null
+        }
+      ],
+      "metrics": [
+        {
+          "metric_id": "METRIC1",
+          "metric_name": "replace_with_metric_name",
+          "direction": "higher|lower",
+          "definition": "Define the metric, units and aggregation.",
+          "source_ref": null
+        }
+      ],
+      "methods": [
+        {
+          "method_id": "M1",
+          "method_name": "replace_with_method_name",
+          "role": "baseline|proposed|variant",
+          "source_ref": null
+        }
+      ]
+    }
+  },
+  "results": [
+    {
+      "method_id": "M1",
+      "history": "Workspace-relative path to the separately maintained method/version history.",
+      "selected_version_id": "M1-V1",
+      "evaluation_type": "full",
+      "performance": [
+        {
+          "dataset_id": "DS1",
+          "metric_id": "METRIC1",
+          "value": [0.82]
+        }
+      ],
+      "evidence": {
+        "inference_outputs": ["runs/<run_id>/predictions.npy"],
+        "metric_computation_code": ["code/metrics.py"],
+        "model_parameters": ["runs/<run_id>/model.pt"],
+        "inference_code": ["code/inference.py"],
+        "inference_data": ["data/test.json"],
+        "training_data": ["data/train.json"],
+        "training_code": ["code/train.py"]
+      }
+    }
+  ]
+}

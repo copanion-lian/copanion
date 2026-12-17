@@ -1,0 +1,11 @@
+{
+  "template": true,
+  "reviews": [
+    {
+      "review_id": "R1",
+      "section": "Copy the active section name from the writing plan, or use overall.",
+      "review_path": "problems/<problem_id>/paper/reviews/paper/chapter-name.md",
+      "status": "active"
+    }
+  ]
+}

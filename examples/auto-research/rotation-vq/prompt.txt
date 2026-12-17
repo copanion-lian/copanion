@@ -1,0 +1,1 @@
+Use Auto Research to investigate better ways to train vector-quantized autoencoders, focusing on gradient propagation through the quantization step. Review related work, develop and test a promising method, and write a research paper presenting the approach and experimental findings.

@@ -1,0 +1,11 @@
+{
+  "template": true,
+  "evidence": [
+    {
+      "paper_content": "Identify the manuscript claim, method description, result, figure, or table supported by this source.",
+      "source_type": "Registered upstream entity type, such as method, method_version, experiment, dataset, metric, run, or paper.",
+      "source_id": "Copy the existing upstream ID without renaming or creating a new ID.",
+      "source_path": "Workspace-relative path to the canonical source record containing the ID."
+    }
+  ]
+}

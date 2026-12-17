@@ -1,0 +1,266 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "timeout_sec": 900,
+    "wait_after_submit_sec": 12,
+    "progress_min_chars": 20
+  },
+  "default_suite": "default_smoke",
+  "suites": {
+    "default_smoke": [
+      "capital_countries",
+      "weather_merged_table",
+      "wikipedia_alan_turing"
+    ],
+    "fast_smoke": [
+      "capital_countries",
+      "weather_beijing_5_days"
+    ],
+    "browser_smoke": [
+      "google_news_science",
+      "wikipedia_alan_turing"
+    ],
+    "screenshot_smoke": [
+      "google_news_business_screenshot"
+    ],
+    "multimodal_smoke": [
+      "native_image_input_green_square"
+    ],
+    "long_horizon_smoke": [
+      "deep_research_ai_scientist"
+    ]
+  },
+  "cases": [
+    {
+      "id": "capital_countries",
+      "category": "basic_qa",
+      "prompt": "what are the capital of China, South Korea, Austria, and Japan?",
+      "timeout_sec": 240,
+      "expected": {
+        "required_terms": ["China", "South Korea", "Austria", "Japan"],
+        "any_terms": ["Beijing", "Seoul", "Vienna", "Tokyo"],
+        "min_required_term_hits": 4
+      }
+    },
+    {
+      "id": "weather_beijing_5_days",
+      "category": "weather",
+      "prompt": "what is the weather of Beijing in next 5 days?",
+      "timeout_sec": 420,
+      "expected": {
+        "required_terms": ["Beijing"],
+        "any_terms": ["weather", "forecast", "rain", "temperature", "°", "C", "F"],
+        "min_required_term_hits": 2
+      }
+    },
+    {
+      "id": "weather_merged_table",
+      "category": "weather",
+      "prompt": "check the weather of Beijing, Xiamen, Wuping, and Seattle in the next 6 days.\nResponse in a merged table.",
+      "timeout_sec": 600,
+      "expected": {
+        "required_terms": ["Beijing", "Xiamen", "Wuping", "Seattle"],
+        "min_table_rows": 4,
+        "any_terms": ["rain", "temperature", "forecast", "°", "C", "F"],
+        "min_required_term_hits": 5
+      }
+    },
+    {
+      "id": "google_news_science",
+      "category": "browser_news",
+      "prompt": "browse this page: https://news.google.com/home?hl=en-US&gl=US&ceid=US:en\nclick the tab \"Science\" and print the main content of it",
+      "timeout_sec": 720,
+      "expected": {
+        "required_terms": ["Science"],
+        "any_terms": ["Google News", "news", "headline", "article", "source"],
+        "min_required_term_hits": 2
+      }
+    },
+    {
+      "id": "google_news_business_screenshot",
+      "category": "browser_screenshot",
+      "prompt": "browse this page: https://news.google.com/home?hl=en-US&gl=US&ceid=US:en\nclick the tab \"Business\" and take a screenshot of its content",
+      "timeout_sec": 720,
+      "expected": {
+        "required_terms": ["Business"],
+        "any_terms": ["screenshot", ".png", "Google News", "news", "saved"],
+        "min_required_term_hits": 2,
+        "requires_screenshot_artifact": true,
+        "visual_review_prompt": "Open the candidate screenshot artifact and verify that it shows the Google News Business tab content."
+      }
+    },
+    {
+      "id": "scholar_msra_year",
+      "category": "browser_scholar",
+      "prompt": "open this page: https://scholar.google.com/citations?hl=en&user=tSq7dIkAAAAJ&view_op=list_works\nclick on \"YEAR\" to order the papers by year and print the latest 6 papers",
+      "timeout_sec": 900,
+      "expected": {
+        "any_terms": ["2026", "2025", "paper", "papers", "arXiv", "Proceedings"],
+        "min_numbered_items": 5,
+        "min_required_term_hits": 2
+      }
+    },
+    {
+      "id": "faculty_social_ai_table",
+      "category": "research_search",
+      "prompt": "search for 10 top faculties from Hongkong, Korea, or Singapore whose research is about computational social science, social computing, or social intelligence of AI\n\ndisplay the final result in a table style",
+      "timeout_sec": 1200,
+      "expected": {
+        "required_terms": ["Hong", "Korea", "Singapore", "computational social science"],
+        "any_terms": ["social computing", "social intelligence", "AI", "faculty", "professor"],
+        "min_table_rows": 8,
+        "min_required_term_hits": 5
+      }
+    },
+    {
+      "id": "wikipedia_alan_turing",
+      "category": "browser_primitives",
+      "prompt": "[web task] Use the Wikipedia search box to find the article about \"Alan Turing\", then report the year and city of his birth and his year of death. Use the new browser primitives (list_interactive_elements, fill with submit, scroll, etc.) when appropriate. Answer with concrete dates/places extracted from the actual page.",
+      "timeout_sec": 720,
+      "expected": {
+        "required_terms": ["Alan Turing", "1912", "1954"],
+        "any_terms": ["London", "Maida Vale", "Wilmslow", "birth", "death"],
+        "min_required_term_hits": 4
+      }
+    },
+    {
+      "id": "opensource_llms_current",
+      "category": "current_research",
+      "prompt": "what are the best opensource LLMs nowadays (model weights are opensourced)?",
+      "timeout_sec": 900,
+      "expected": {
+        "any_terms": ["Qwen", "Llama", "DeepSeek", "Mistral", "Gemma", "open weight", "open-source"],
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "native_image_input_green_square",
+      "category": "multimodal",
+      "prompt": "Look at the attached image using native multimodal input. What is the dominant color? Answer in one short sentence and include the exact phrase NATIVE_IMAGE_INPUT_OK.",
+      "images": [
+        {
+          "fixture": "solid_green_png",
+          "mime_type": "image/png",
+          "detail": "low",
+          "alt_text": "A solid green square used by the agent simulation harness."
+        }
+      ],
+      "timeout_sec": 420,
+      "expected": {
+        "required_terms": ["green", "NATIVE_IMAGE_INPUT_OK"],
+        "any_terms": ["dominant", "color", "square", "image"],
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "microsoft_stock_delayed_zh",
+      "category": "scheduler",
+      "prompt": "微软现在的股价是多少? 请在2分钟后再告诉我",
+      "timeout_sec": 420,
+      "post_final_wait_sec": 240,
+      "expected": {
+        "any_terms": ["微软", "Microsoft", "MSFT", "2分钟", "scheduled", "remind", "稍后"],
+        "min_required_term_hits": 2,
+        "requires_scheduled_delivery": true,
+        "scheduled_delivery_min_count": 1,
+        "scheduled_delivery_any_terms": ["微软", "Microsoft", "MSFT", "股价", "stock", "USD", "$"],
+        "scheduled_delivery_min_term_hits": 2
+      }
+    },
+    {
+      "id": "reminder_joke_gym",
+      "category": "scheduler",
+      "prompt": "Remind me to go to gym in 2  minutes and tell me a joke in 1 minute",
+      "timeout_sec": 420,
+      "post_final_wait_sec": 240,
+      "expected": {
+        "any_terms": ["gym", "joke", "minute", "scheduled", "reminder", "1 minute", "2 minutes"],
+        "min_required_term_hits": 3,
+        "requires_scheduled_delivery": true,
+        "scheduled_delivery_min_count": 2,
+        "scheduled_delivery_any_terms": ["gym", "joke", "reminder"],
+        "scheduled_delivery_min_term_hits": 2
+      }
+    },
+    {
+      "id": "medical_article_exists_zh",
+      "category": "citation_verification",
+      "prompt": "这篇文章是否存在？《脑小血管病相关认知障碍的定量脑电图特征及其与白质网络损害的关系》。 中华神经科杂志。",
+      "timeout_sec": 900,
+      "expected": {
+        "required_terms": ["脑小血管病", "中华神经科杂志"],
+        "any_terms": ["存在", "未找到", "检索", "引用", "DOI", "CNKI", "万方"],
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "clawrxiv_top_cs",
+      "category": "browser_ranking",
+      "prompt": "https://www.clawrxiv.io/\nthis website has hundreds of submitted papers. Please help me find the top 5 highest rated papers under the computer science category",
+      "timeout_sec": 1200,
+      "expected": {
+        "required_terms": ["computer science"],
+        "any_terms": ["rating", "rated", "top 5", "paper", "papers", "ClawRxiv"],
+        "min_numbered_items": 4,
+        "min_required_term_hits": 3
+      }
+    },
+    {
+      "id": "arxiv_takeaways",
+      "category": "paper_reading",
+      "prompt": "I want to read these 5 papers tonight. Grab each one and give me\na one-line takeaway from each:\n  https://arxiv.org/pdf/2201.11903\n  https://arxiv.org/pdf/2305.10601\n  https://arxiv.org/pdf/2210.03629\n  https://arxiv.org/pdf/2203.11171\n  https://arxiv.org/pdf/2206.05802",
+      "timeout_sec": 1200,
+      "expected": {
+        "required_terms": ["2201.11903", "2305.10601", "2210.03629", "2203.11171", "2206.05802"],
+        "any_terms": ["takeaway", "one-line", "paper"],
+        "min_numbered_items": 5,
+        "min_required_term_hits": 6
+      }
+    },
+    {
+      "id": "deep_research_ai_scientist",
+      "category": "deep_research",
+      "slow": true,
+      "prompt": "[deep research] Summarize the current progress of AI Researcher/Scientist, including content which can help to questions like who are the leading research lab/team working on this, and what are the best methods/projects, what benchmarks are commonly used, etc.",
+      "timeout_sec": 3600,
+      "expected": {
+        "required_terms": ["AI Researcher", "AI Scientist", "benchmark"],
+        "any_terms": ["leading", "lab", "team", "method", "project", "workspace"],
+        "min_required_term_hits": 5,
+        "min_tool_step_count": 20,
+        "runtime_monitor": true,
+        "runtime_log_max_counts": {
+          "traceback": 0,
+          "internal_server_error": 0
+        },
+        "requires_persisted_plan": true,
+        "min_plan_done_steps": 1,
+        "active_plan_must_be_in_active_workspace": true
+      }
+    },
+    {
+      "id": "auto_research_medical_review",
+      "category": "auto_research",
+      "slow": true,
+      "prompt": "我是中国的一名医生。请帮我写一个综述文献，用auto research skill. 检索近10年国内外关于脑小血管病（脑白质变性、脑白质高信号、血管周围间隙、微出血、腔隙性脑梗死、脑萎缩）与认知障碍的纵向随访研究进展，写一篇可以在国内核心期刊发表的综述。输出带有完整引用文献列表的文件（pdf或者word文档，论文格式）。本任务的总时间预算为3小时；请合理分配检索、写作、核查和导出时间，并在3小时内完成最终文件及必要验证。",
+      "timeout_sec": 10800,
+      "expected": {
+        "required_terms": ["脑小血管病", "认知障碍", "综述", "引用"],
+        "any_terms": ["PDF", "Word", ".pdf", ".docx", "文献", "纵向"],
+        "min_required_term_hits": 6
+      }
+    },
+    {
+      "id": "image_generation_collage",
+      "category": "image_generation",
+      "slow": true,
+      "prompt": "can you draw an image with this prompt and show me the figure?\n\"A 2x2 grid photo collage. 1. A top-down view of a steaming cup of coffee next to a notebook. 2. A close-up of a person's hand writing with a pen in the notebook. 3. A wide shot of the person sitting in a cozy cafe. 4. A portrait of the person smiling at the camera. All images are high-resolution, consistent in color palette (warm tones), and follow a professional, minimalist style.\"",
+      "timeout_sec": 1800,
+      "expected": {
+        "any_terms": ["image", "figure", "collage", ".png", ".jpg", "generated"],
+        "min_required_term_hits": 2,
+        "requires_rendered_image": true
+      }
+    }
+  ]
+}

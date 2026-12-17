@@ -1,0 +1,7 @@
+{
+  "template": true,
+  "current_stage": "Enter the canonical skill name of the active stage being completed.",
+  "decision": "ACCEPT|REFINE",
+  "next_stage": "Enter the canonical skill name of the target stage selected using the stage routing guidance and workflow_plan.json, or replace this value with null to finish the workflow.",
+  "reason": "Explain why the stage result supports this decision and target, citing relevant artifacts, what the next stage must retain or change, and any unresolved completion feedback."
+}
