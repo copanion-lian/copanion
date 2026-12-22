@@ -200,6 +200,22 @@ def test_tabs_keep_independent_selections_including_empty_chat(chat_app):
     expect(second.locator("#messagesContainer .message")).to_have_count(0)
 
 
+def test_new_chat_leaves_the_server_context_alone(chat_app):
+    # Each conversation has its own session, and with it its own context on the
+    # server. Asking the server to clear "the" context on New chat emptied the
+    # one of the conversation being left.
+    page = open_chat(chat_app)
+    send(page, "First conversation")
+    chat_app.requests.clear()
+    new_chat(page)
+    send(page, "Second conversation")
+    select(page, "First conversation")
+    send(page, "Back in the first one")
+    assert not any(path == "/context/clear" for _, path, _ in chat_app.requests)
+    first, second, again = (task["session_id"] for task in chat_app.tasks)
+    assert first != second and again == first
+
+
 def test_deletion_syncs_without_clearing_other_server_context(chat_app):
     first = seed_two_chats(chat_app)
     second = open_chat(chat_app)
