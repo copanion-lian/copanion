@@ -22,6 +22,7 @@ from loguru import logger
 
 from copanion.core.context import MessageRole
 from copanion.core.exceptions import VisionNotSupportedError
+from copanion.core.execution_context import AbortRequested, run_unless_aborted
 from copanion.core.fragments import is_framework_context
 from copanion.core.plan import TaskPlan
 from copanion.utils.json_repair import robust_json_parse
@@ -445,13 +446,23 @@ changing the loaded plan."""
             else:
                 planner_messages.append({"role": "user", "content": current_label})
 
-            try:
-                result = await self.llm_client.call(
+            # Race the planner against Stop. A Stop pressed while it is thinking
+            # must end the run right away instead of waiting for, and then
+            # recording, a plan for a task the user has just cancelled.
+            abort_event = getattr(
+                getattr(self, "_exec_ctx", None), "abort_event", None
+            )
+
+            def call_planner() -> Any:
+                return self.llm_client.call(
                     system_prompt=planning_prompt,
                     messages=planner_messages,
                     tools=None,
                     temperature=self.temperature,
                 )
+
+            try:
+                result = await run_unless_aborted(abort_event, call_planner)
             except VisionNotSupportedError:
                 # Text-only backbone rejected the native images. Remember it for
                 # the rest of the session and retry the planner text-only so
@@ -462,12 +473,7 @@ changing the loaded plan."""
                     "retrying planner with text only"
                 )
                 planner_messages[-1] = {"role": "user", "content": current_label}
-                result = await self.llm_client.call(
-                    system_prompt=planning_prompt,
-                    messages=planner_messages,
-                    tools=None,
-                    temperature=self.temperature,
-                )
+                result = await run_unless_aborted(abort_event, call_planner)
             self._account_llm_cost(result)
             response = result.get("content", "").strip()
 
@@ -602,6 +608,11 @@ changing the loaded plan."""
             logger.info(f"First-step planner: created plan with {len(raw_steps)} steps for '{goal}'")
             return True
 
+        except AbortRequested:
+            # Not a planning failure: the user pressed Stop. The run loop ends
+            # the run as aborted right after setup.
+            logger.info("First-step planner abandoned: Stop requested")
+            return False
         except Exception as e:
             logger.warning(f"First-step planning failed: {e}, proceeding without plan")
             return False

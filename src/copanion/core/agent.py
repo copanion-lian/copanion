@@ -39,7 +39,12 @@ from copanion.core.completion.adapter import (
     ReflectionRuntime,
 )
 from copanion.core.constants import FALLBACK_TOOL_RESULT_MAX_CHARS
-from copanion.core.execution_context import ExecutionContext, UsageLedgerBinding
+from copanion.core.execution_context import (
+    AbortRequested,
+    ExecutionContext,
+    UsageLedgerBinding,
+    run_unless_aborted,
+)
 from copanion.core.failure_classifier import classify_failure
 from copanion.core.fragments import is_framework_only
 from copanion.core.gpu_resources import gpu_policy_hint, resolve_task_gpu_policy
@@ -52,6 +57,7 @@ from copanion.core.runtime.output import (
     sanitize_final_response,
 )
 from copanion.core.runtime.completion_runtime import AgentCompletionRuntime
+from copanion.core.runtime.guards import user_abort_decision
 from copanion.core.runtime.model import AgentBackboneModelRuntime
 from copanion.core.runtime.planning import AgentPlanRuntime
 from copanion.core.policy import PolicyAggregator
@@ -763,6 +769,11 @@ class Agent(
         self._task_memory_context: str = ""
         self._run_lock = asyncio.Lock() # Serialize concurrent run()/run_stream() calls
         self._run_lock_owner: Optional[asyncio.Task] = None
+        # Stops aimed at the run of one task that does not hold the run lock
+        # yet (see abort()): the tasks they are for and, for each task that is
+        # waiting for the lock, the future that ends its wait.
+        self._stopped_before_start: Set[asyncio.Task] = set()
+        self._run_lock_waiters: Dict[asyncio.Task, "asyncio.Future[None]"] = {}
         self._budget_policy = BudgetPolicy(max_steps=max_steps, max_reflections=2)
         self.max_reflections = self._budget_policy.max_reflections # Max self-reflection continuations per run
         # Per-task cost budget (USD). The controller resolves the ceiling via
@@ -1301,13 +1312,20 @@ Set scope:
             "Which workspace (if any) does the request continue?"
         )
         try:
-            response = await self.llm_client.call(
-                system_prompt=system_prompt,
-                messages=[{"role": "user", "content": user_msg}],
-                tools=None,
-                temperature=0.0,
-                max_tokens=240,
+            # Raced against Stop like the other model calls of a run: this one
+            # sits in the setup of every follow-up message.
+            response = await run_unless_aborted(
+                getattr(getattr(self, "_exec_ctx", None), "abort_event", None),
+                lambda: self.llm_client.call(
+                    system_prompt=system_prompt,
+                    messages=[{"role": "user", "content": user_msg}],
+                    tools=None,
+                    temperature=0.0,
+                    max_tokens=240,
+                ),
             )
+        except AbortRequested:
+            raise
         except Exception as e:
             logger.warning(f"workspace continuation judge failed: {e}")
             return None, "Continuation judge call failed", "ambiguous"
@@ -2097,18 +2115,49 @@ Set scope:
         )
         return child
 
-    def abort(self) -> None:
+    def abort(self, run_task: Optional[asyncio.Task] = None) -> None:
         """Signal the agent to abort the current task.
 
-        Sets both the legacy bool flag (checked in the main loop at step
-        boundaries) and the asyncio.Event on ``_exec_ctx`` (raced by the
-        parallel tool orchestrator to cancel in-flight calls).
+        Sets both the legacy bool flag (checked by run setup and by the main
+        loop at its checkpoints) and the asyncio.Event on ``_exec_ctx`` (raced
+        by the parallel tool orchestrator and by in-flight model calls so the
+        wait is abandoned promptly).
+
+        ``run_task`` names the asyncio task that drives the run this Stop is
+        aimed at. The server passes the session's task, because one agent
+        serves every conversation and their runs take turns on the run lock.
+        If that task holds the lock, this is a plain ``abort()``. If it does
+        not, the run in progress (another conversation's, if there is one) is
+        left alone and the Stop is kept for that task only: ``_run_scope``
+        ends its run as aborted, at once when it is queued for the lock,
+        otherwise as soon as it starts (a Stop sent right behind the message
+        is handled before the task had its first slice). Callers that stop
+        whatever is running leave ``run_task`` out.
         """
+        if run_task is not None and self._run_lock_owner is not run_task:
+            self._keep_stop_for(run_task)
+            return
+        self._signal_abort()
+
+    def _signal_abort(self) -> None:
+        """Raise the abort flag and event for the run that holds the run lock."""
         self._abort_flag = True
         try:
             self._exec_ctx.abort_event.set()
         except Exception: # defensive  - never let abort() raise
             logger.exception("abort(): failed to set exec_ctx.abort_event")
+
+    def _keep_stop_for(self, run_task: asyncio.Task) -> None:
+        """Keep a Stop for ``run_task``'s run and end its wait for the run lock."""
+        if run_task.done():
+            return
+        if run_task not in self._stopped_before_start:
+            self._stopped_before_start.add(run_task)
+            # Forgotten with the task, in case the task never starts a run.
+            run_task.add_done_callback(self._stopped_before_start.discard)
+        waiter = self._run_lock_waiters.get(run_task)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
 
     def steer(self, message: str, *, source: str = "user") -> Dict[str, Any]:
         """Queue live human input for the active task.
@@ -2251,7 +2300,11 @@ Set scope:
             logger.debug("Browser reset skipped: navigate tool not found or has no browser_context")
 
     def reset_abort(self) -> None:
-        """Reset the abort flag. Called before starting a new task."""
+        """Reset the abort flag. Called when a new run starts (``_run_scope``).
+
+        Stops kept for other tasks (``abort(run_task=...)``) stay: they are
+        for runs that have not started.
+        """
         self._abort_flag = False
         try:
             self._exec_ctx.abort_event.clear()
@@ -5053,6 +5106,13 @@ Use the FULL PATH shown above when calling read_file."""
                     f"Workspace: {resolved_path} (source={source})  - {rationale}"
                 )
                 return
+            except AbortRequested:
+                # Stop was pressed while the continuation judge was deciding.
+                # Without its verdict neither reusing a workspace nor reserving
+                # a new one is right, so the binding stays as it was; setup
+                # ends the run at its next checkpoint.
+                logger.info("Workspace resolution stopped by user abort")
+                return
             except Exception as e:
                 logger.warning(f"session workspace allocation failed; falling back: {e}")
 
@@ -5311,7 +5371,10 @@ Use the FULL PATH shown above when calling read_file."""
         publish_current_session: bool = False,
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        async with self._run_scope():
+        async with self._run_scope() as started:
+            if started is False:
+                yield self._stopped_before_start_event()
+                return
             if session_id:
                 self.set_session_id(
                     session_id,
@@ -5352,7 +5415,11 @@ Use the FULL PATH shown above when calling read_file."""
         """
         text, image_inputs = normalize_input(task, images)
         already_scoped = self._run_lock_owner is asyncio.current_task()
-        async with self._run_scope():
+        async with self._run_scope() as started:
+            if started is False:
+                # Not a run of this agent, so observers are not told either.
+                yield self._stopped_before_start_event()
+                return
             previous_emitter = None
             if not already_scoped:
                 if session_id:
@@ -5386,19 +5453,103 @@ Use the FULL PATH shown above when calling read_file."""
 
     @asynccontextmanager
     async def _run_scope(self):
-        """Serialize runs while allowing one task to delegate through overrides."""
+        """Serialize runs while allowing one task to delegate through overrides.
+
+        Yields ``False``, holding nothing, when a Stop aimed at this task's
+        run (``abort(run_task=...)``) found it queued behind another run. The
+        agent is busy with that run, so the caller reports this one as aborted
+        without touching the agent.
+        """
         task = asyncio.current_task()
         if task is not None and self._run_lock_owner is task:
-            yield
+            yield True
             return
 
-        await self._run_lock.acquire()
+        if not await self._acquire_run_lock(task):
+            yield False
+            return
         self._run_lock_owner = task
+        # A Stop belongs to the run that was active when it was pressed, so
+        # clear any stale request here: at the very start of a run, before
+        # this run awaits anything. The reset used to sit at the end of setup,
+        # which silently wiped a Stop pressed while the workspace was being
+        # resolved or the first-step planner was running. Resetting up front
+        # keeps such a Stop pending for the loop to honour, while a Stop aimed
+        # at the previous run (e.g. the server pre-empting it for a new
+        # message) still cannot leak into this one.
+        self.reset_abort()
+        # The one Stop that must survive the reset is the one kept for this
+        # very run before it began (``abort(run_task=...)``, e.g. sent right
+        # behind the message). Setup finds it at its first checkpoint and the
+        # run ends as aborted.
+        if task in self._stopped_before_start:
+            self._stopped_before_start.discard(task)
+            self._signal_abort()
         try:
-            yield
+            yield True
         finally:
             self._run_lock_owner = None
             self._run_lock.release()
+
+    async def _acquire_run_lock(self, task: Optional[asyncio.Task]) -> bool:
+        """Take the run lock for ``task``; ``False`` if a Stop for it came first.
+
+        A run queued behind another one can only be stopped while it waits
+        here, so the wait is raced against the Stop kept for its task. A wait
+        that is given up (Stop, or the task being cancelled) never keeps the
+        lock, and never disturbs the run that holds it.
+        """
+        lock = self._run_lock
+        waiters = self._run_lock_waiters
+        if task is None or not (lock.locked() or waiters):
+            # Free, so this does not suspend (or there is no task to stop).
+            await lock.acquire()
+            return True
+        if task in self._stopped_before_start:
+            # Stopped before it even began to wait.
+            self._stopped_before_start.discard(task)
+            return False
+
+        stop: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+        acquiring = asyncio.ensure_future(lock.acquire())
+        waiters[task] = stop
+        acquired = False
+        try:
+            await asyncio.wait({acquiring, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if acquiring.done():
+                # Also when the Stop arrived in the same moment: the lock is
+                # ours, so the run starts and ends at its first checkpoint.
+                acquired = acquiring.result()
+        finally:
+            waiters.pop(task, None)
+            if not acquired:
+                self._give_up_run_lock(acquiring)
+        if not acquired:
+            self._stopped_before_start.discard(task)
+        return acquired
+
+    def _give_up_run_lock(self, acquiring: "asyncio.Future[bool]") -> None:
+        """Abandon a wait for the run lock without leaving the lock held."""
+
+        def release_if_acquired(done: "asyncio.Future[bool]") -> None:
+            # The lock was handed over just before the wait was given up.
+            if not done.cancelled() and done.exception() is None:
+                self._run_lock.release()
+
+        acquiring.cancel()
+        acquiring.add_done_callback(release_if_acquired)
+
+    @staticmethod
+    def _stopped_before_start_event() -> Dict[str, Any]:
+        """The terminal event of a run that was stopped while still queued."""
+        return {
+            "type": "aborted",
+            "message": user_abort_decision().message,
+            "step": 0,
+            "tool_calls": 0,
+            "success": False,
+            "reason": "aborted",
+        }
 
     def register_event_observer(
         self, observer: "Callable[[Dict[str, Any]], None] | Any"

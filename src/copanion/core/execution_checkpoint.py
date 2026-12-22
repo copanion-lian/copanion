@@ -309,7 +309,8 @@ async def setup_execution_resume(agent, payload):
     agent._active_system_prompt = payload["system_prompt"]
     agent._completion_reflection_agent.reset_task_state()
     agent._schedule_created_this_run = False
-    agent.reset_abort()
+    # The abort flag is reset when the run starts (``Agent._run_scope``), not
+    # here: a Stop pressed during the awaits above must stay pending for the loop.
     agent._budget_breach_announced = False
     agent._sync_budget_policy_limits()
     return SetupResult(metadata={

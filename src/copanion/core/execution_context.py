@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, Dict, List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from copanion.core.deadline import ExecutionDeadline
@@ -137,3 +137,58 @@ class ExecutionContext:
             subprocess_env=dict(self.subprocess_env),
             metadata=dict(self.metadata),
         )
+
+
+class AbortRequested(Exception):
+    """A wait was given up because ``abort_event`` fired (the user pressed Stop)."""
+
+
+async def run_unless_aborted(
+    abort_event: Optional[asyncio.Event],
+    operation: Callable[[], Awaitable[Any]],
+) -> Any:
+    """Await ``operation()`` but give up as soon as ``abort_event`` is set.
+
+    Model calls can run for a long time. Without this race a Stop pressed
+    mid-call is only noticed once the reply has arrived, i.e. after the answer
+    the user no longer wants has been produced. This is the model-call
+    counterpart of ``copanion.tools.orchestrator._run_with_abort``.
+
+    When the event fires, the pending operation is cancelled *and awaited*
+    before ``AbortRequested`` is raised, so no provider retry loop or open
+    stream keeps running behind the caller. A reply that lands together with
+    the Stop is dropped as well. Cancellation of the caller passes through
+    unchanged, and so does any error raised by the operation itself.
+    """
+    if abort_event is None:
+        return await operation()
+    if abort_event.is_set():
+        raise AbortRequested
+
+    async def start_unless_aborted() -> Any:
+        # This task gets its first slice one event-loop turn after it was
+        # created. A Stop handled in that gap must not start the operation.
+        if abort_event.is_set():
+            raise AbortRequested
+        return await operation()
+
+    run_task = asyncio.ensure_future(start_unless_aborted())
+    abort_wait = asyncio.ensure_future(abort_event.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {run_task, abort_wait}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if abort_wait in done and abort_wait.exception() is None:
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+            raise AbortRequested
+        # The operation finished first. If waiting on the event itself failed
+        # (e.g. an agent reused on a second event loop) there is nothing to
+        # race against, so fall back to a plain wait instead of aborting.
+        return await run_task
+    except asyncio.CancelledError:
+        run_task.cancel()
+        await asyncio.gather(run_task, return_exceptions=True)
+        raise
+    finally:
+        abort_wait.cancel()
