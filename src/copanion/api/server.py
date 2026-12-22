@@ -2491,7 +2491,11 @@ def create_app(
                     on_tool_event=side_channel.emit,
                 ):
                     logger.debug(f"Sending WebSocket event: {event.get('type')}")
-                    _refresh_session_workspace(session, agent)
+                    # A run stopped while it was queued behind another
+                    # conversation's run never held the agent, whose active
+                    # workspace then belongs to that other conversation.
+                    if getattr(agent, "_run_lock_owner", current_task) is current_task:
+                        _refresh_session_workspace(session, agent)
                     # Suppress watchdog-poll noise from the WebUI step
                     # stream to keep the agent-steps panel readable on
                     # long batch-judgment runs (the progress bar
@@ -2664,7 +2668,8 @@ def create_app(
                             "message": "No task is currently running",
                         })
                         return
-                    agent.abort()
+                    # Aimed at this conversation's run, like the Stop button.
+                    agent.abort(run_task=getattr(sess, "task", None))
                     sess.resolve_progress_card(action_return["progress_id"])
                     await _persist_progress_card_state(sess)
                 elif action == "request_details":
@@ -2949,7 +2954,13 @@ def create_app(
                 if msg_type == "abort":
                     sess = active_session
                     if agent and sess and sess.is_active():
-                        agent.abort()
+                        # Aimed at this session's task. One agent serves every
+                        # conversation, so a plain abort() would stop whichever
+                        # run is in progress (another conversation's when this
+                        # one is queued behind it), and would be cleared at run
+                        # start when it is handled before this task's first
+                        # slice (a Stop sent right behind the message).
+                        agent.abort(run_task=sess.task)
                         logger.info("Abort request received from client")
                         await sender.send_json({
                             "type": "abort_received",
@@ -3053,7 +3064,10 @@ def create_app(
                 # so the new task can take over.
                 existing = sessions.get(session_id)
                 if existing and existing.is_active():
-                    agent.abort()
+                    # ``run_task``: only this session's own run is replaced.
+                    # It may be queued behind another conversation's run, or
+                    # may not have started yet (two messages back to back).
+                    agent.abort(run_task=existing.task)
                     try:
                         await existing.task
                     except Exception:

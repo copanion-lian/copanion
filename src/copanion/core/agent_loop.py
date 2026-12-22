@@ -36,13 +36,16 @@ from copanion.core.deadline import (
     finalization_floor_seconds,
 )
 from copanion.core.exceptions import LLMError
+from copanion.core.execution_context import AbortRequested, run_unless_aborted
 from copanion.core.runtime import (
     FinalOutcome,
+    GuardDecision,
     LoopServices,
     RunRequest,
     RunRuntime,
     RunState,
 )
+from copanion.core.runtime.guards import user_abort_decision
 from copanion.core.runtime.profiles import AgentProfile, select_profile
 from copanion.utils.config import get_settings
 
@@ -625,6 +628,84 @@ class ReActLoop(LoopStrategy):
     ) -> Any:
         return await self._services().guards.after_tool_batch(request, state)
 
+    def _abort_guard_decision(self, state: RunState) -> Optional[GuardDecision]:
+        """Return the guards' abort decision once the user has pressed Stop.
+
+        ``before_step`` reports a Stop only at the top of a step. This is the
+        same check for the windows in between: right after setup, when a model
+        reply arrives, and before a final answer is committed.
+        """
+        check = getattr(self._services().guards, "check_abort", None)
+        if not callable(check):
+            return None
+        decision = check(state)
+        if isinstance(decision, GuardDecision) and decision.should_stop:
+            return decision
+        return None
+
+    async def _run_unless_stopped(
+        self,
+        operation: Callable[[], Awaitable[Any]],
+        *,
+        state: RunState,
+    ) -> Any:
+        """Run a model-phase operation, abandoning it as soon as Stop is pressed.
+
+        Raises ``AbortRequested`` once the pending call has been cancelled, so
+        the caller can end the run as aborted without using any of the reply.
+        The operation is not started at all when a Stop is already pending
+        (e.g. pressed while the context was being compacted).
+        """
+        if self._abort_guard_decision(state) is not None:
+            raise AbortRequested
+        return await run_unless_aborted(
+            getattr(state.execution, "abort_event", None),
+            operation,
+        )
+
+    async def _finish_aborted(
+        self,
+        *,
+        task: str,
+        state: RunState,
+        step: int,
+        tool_call_count: int,
+        start_time: float,
+        decision: Any = None,
+    ) -> Dict[str, Any]:
+        """Record a user Stop, finalize the run, and build the ``aborted`` event.
+
+        Shared by every point where the loop notices a Stop, so the history it
+        leaves (the abort hint as a user turn, then the acknowledgement) and
+        the event it emits are the same wherever the run was interrupted.
+        """
+        if decision is None:
+            decision = user_abort_decision(step)
+        logger.info(f"Task aborted at step {step} by user request")
+        state.context.update_state(is_running=False)
+        abort_user_msg = str(decision.metadata.get("user_message") or "")
+        abort_assistant_msg = (
+            decision.message or user_abort_decision(step).message
+        )
+        if abort_user_msg:
+            self._add_user_message(state, abort_user_msg)
+        self._add_assistant_message(state, abort_assistant_msg)
+        await self._finalize_run(
+            task=task,
+            content=abort_assistant_msg,
+            step=step,
+            tool_call_count=tool_call_count,
+            start_time=start_time,
+            success=False,
+            reason="aborted",
+        )
+        return {
+            "type": "aborted",
+            "message": abort_assistant_msg,
+            "step": step,
+            "tool_calls": tool_call_count,
+        }
+
     def _limit_completion_blocker(
         self,
         completion_service: Any,
@@ -821,7 +902,26 @@ class ReActLoop(LoopStrategy):
         # the normal finalize path (which writes the task log) already ran.
         self._did_finalize = False
 
+        async def aborted_event(decision: Any = None) -> Dict[str, Any]:
+            # ``step`` / ``tool_call_count`` are read when the Stop is handled.
+            return await self._finish_aborted(
+                task=task,
+                state=state,
+                step=step,
+                tool_call_count=tool_call_count,
+                start_time=start_time,
+                decision=decision,
+            )
+
         try:
+            # A Stop pressed while the run was being set up is still pending
+            # here (setup no longer clears it). End the run now instead of
+            # answering a task the user has already cancelled.
+            stop_decision = self._abort_guard_decision(state)
+            if stop_decision is not None:
+                yield await aborted_event(stop_decision)
+                return
+
             while True:
                 state.current_step = step
                 state.metadata["start_time"] = start_time
@@ -831,32 +931,7 @@ class ReActLoop(LoopStrategy):
                 )
                 if guard_decision is not None and guard_decision.should_stop:
                     if guard_decision.reason == "aborted":
-                        logger.info(f"Task aborted at step {step} by user request")
-                        state.context.update_state(is_running=False)
-                        abort_user_msg = str(
-                            guard_decision.metadata.get("user_message") or ""
-                        )
-                        abort_assistant_msg = guard_decision.message or (
-                            "Understood! Task aborted. I'm ready for your next task."
-                        )
-                        if abort_user_msg:
-                            self._add_user_message(state, abort_user_msg)
-                        self._add_assistant_message(state, abort_assistant_msg)
-                        await self._finalize_run(
-                            task=task,
-                            content=abort_assistant_msg,
-                            step=step,
-                            tool_call_count=tool_call_count,
-                            start_time=start_time,
-                            success=False,
-                            reason="aborted",
-                        )
-                        yield {
-                            "type": "aborted",
-                            "message": abort_assistant_msg,
-                            "step": step,
-                            "tool_calls": tool_call_count,
-                        }
+                        yield await aborted_event(guard_decision)
                         return
 
                     if guard_decision.reason in {"budget", "budget_hard_stop"}:
@@ -965,6 +1040,7 @@ class ReActLoop(LoopStrategy):
                             f"{hint_len} chars)"
                         )
 
+                stopped_mid_call = False
                 try:
                     # Checkpoint only research model boundaries, never the
                     # terminal summary/error path. Tools are never replayed.
@@ -976,12 +1052,19 @@ class ReActLoop(LoopStrategy):
                             step=step, tool_calls=tool_call_count,
                             reflections=reflection_count,
                         )
-                    response_text, tool_calls = await self._call_model_with_tools(
-                        request=request,
+                    # Raced against Stop so a long model call does not keep the
+                    # run alive (and then answer) after the user cancelled it.
+                    response_text, tool_calls = await self._run_unless_stopped(
+                        lambda: self._call_model_with_tools(
+                            request=request,
+                            state=state,
+                            system_prompt=base_system_prompt_for_loop,
+                            messages=messages,
+                        ),
                         state=state,
-                        system_prompt=base_system_prompt_for_loop,
-                        messages=messages,
                     )
+                except AbortRequested:
+                    stopped_mid_call = True
                 except _ModelPhaseDeadlineExpired:
                     guard_stop_reason = "timeout"
                     state.stop_reason = guard_stop_reason
@@ -1008,6 +1091,14 @@ class ReActLoop(LoopStrategy):
                     )
                     llm_failure_reason = str(e)
                     break
+
+                # Stop pressed while the model was working (the call above was
+                # abandoned) or just as its reply arrived: drop the reply. No
+                # thinking text is shown, no tool is run and no answer is given.
+                stop_decision = self._abort_guard_decision(state)
+                if stopped_mid_call or stop_decision is not None:
+                    yield await aborted_event(stop_decision)
+                    return
 
                 steer_event = self._inject_live_steers(
                     request=request,
@@ -1079,17 +1170,22 @@ class ReActLoop(LoopStrategy):
 
                     effective_task = completion_service.effective_task(request, state)
                     try:
-                        completion_decision = await self._run_before_finalization(
-                            lambda: completion_service.evaluate_completion(
-                                request,
-                                state,
-                                response=response_text,
-                                step=step,
-                                reflection_count=reflection_count,
-                                tool_call_count=tool_call_count,
+                        completion_decision = await self._run_unless_stopped(
+                            lambda: self._run_before_finalization(
+                                lambda: completion_service.evaluate_completion(
+                                    request,
+                                    state,
+                                    response=response_text,
+                                    step=step,
+                                    reflection_count=reflection_count,
+                                    tool_call_count=tool_call_count,
+                                ),
+                                state=state,
                             ),
                             state=state,
                         )
+                    except AbortRequested:
+                        stopped_mid_call = True
                     except _ModelPhaseDeadlineExpired:
                         if best_response is None and response_text.strip():
                             best_response = response_text
@@ -1106,6 +1202,13 @@ class ReActLoop(LoopStrategy):
                         )
                         logger.error(llm_failure_reason)
                         break
+                    # Same rule while the candidate answer is being checked: a
+                    # Stop pressed during completion evaluation must not be
+                    # followed by a final answer.
+                    stop_decision = self._abort_guard_decision(state)
+                    if stopped_mid_call or stop_decision is not None:
+                        yield await aborted_event(stop_decision)
+                        return
                     steer_event = self._inject_live_steers(
                         request=request,
                         state=state,
@@ -1338,6 +1441,14 @@ class ReActLoop(LoopStrategy):
                             logger.info("Anti-regression: LLM judge prefers earlier response, reverting")
                             response_text = best_response
 
+                    # Last checkpoint before an answer is committed: the
+                    # anti-regression judge above may have waited on a model,
+                    # and every exit below delivers a final answer or loops.
+                    stop_decision = self._abort_guard_decision(state)
+                    if stop_decision is not None:
+                        yield await aborted_event(stop_decision)
+                        return
+
                     if completion_decision.source == "reflection_subagent":
                         completion_service.clear_contract_block_if_reflection_accepted(
                             request,
@@ -1496,6 +1607,14 @@ class ReActLoop(LoopStrategy):
                         )
                     break
 
+            # A Stop outranks a limit-triggered summary: the step guard reports
+            # max-steps/timeout before it looks at the abort flag, and a
+            # provider failure can coincide with a Stop.
+            stop_decision = self._abort_guard_decision(state)
+            if stop_decision is not None:
+                yield await aborted_event(stop_decision)
+                return
+
             # Max steps or timeout  - get final summary
             elapsed_time = time.time() - start_time
             timeout_seconds = self._timeout_seconds(request, state)
@@ -1553,13 +1672,19 @@ class ReActLoop(LoopStrategy):
                 messages.append({"role": "user", "content": stop_instruction})
 
                 summary_timed_out = False
+                summary_stopped = False
                 try:
-                    final_text = await self._call_final_summary_model(
-                        request=request,
+                    final_text = await self._run_unless_stopped(
+                        lambda: self._call_final_summary_model(
+                            request=request,
+                            state=state,
+                            system_prompt=system_prompt,
+                            messages=messages,
+                        ),
                         state=state,
-                        system_prompt=system_prompt,
-                        messages=messages,
                     )
+                except AbortRequested:
+                    summary_stopped = True
                 except _FinalSummaryDeadlineExpired:
                     summary_timed_out = True
                     final_text = self._deadline_fallback_summary(
@@ -1581,6 +1706,11 @@ class ReActLoop(LoopStrategy):
                         "Final-summary provider timed out; using a deterministic "
                         "partial result"
                     )
+                if summary_stopped:
+                    # Stop pressed while the summary was being written: the
+                    # user asked for no result, so do not deliver one.
+                    yield await aborted_event()
+                    return
                 if not final_text:
                     final_text = f"Unable to complete task within {reason} limit."
                 contract_failure = self._limit_completion_blocker(

@@ -63,6 +63,27 @@ class GuardDecision:
         return self.action == "stop"
 
 
+def user_abort_decision(step: int = 0) -> GuardDecision:
+    """The stop decision for a user abort (Stop button / ``Agent.abort()``).
+
+    Single source for the two messages every abort path records, so a run
+    stopped during setup or in the middle of a model call leaves the same
+    conversation history as one stopped at a step boundary.
+    """
+    return GuardDecision(
+        action="stop",
+        reason="aborted",
+        message="Understood! Task aborted. I'm ready for your next task.",
+        metadata={
+            "step": step,
+            "user_message": (
+                "[[AGENT_HINT: Abort]] Stop executing, I don't want the "
+                "results now and will assign a new task."
+            ),
+        },
+    )
+
+
 class RuntimeGuards(Protocol):
     """Policy checkpoints around model/tool/planning work.
 
@@ -82,6 +103,8 @@ class RuntimeGuards(Protocol):
     async def after_planning_update(
         self, request: Any, state: Any, update: PlanningUpdate
     ) -> GuardDecision: ...
+
+    def check_abort(self, state: Any) -> GuardDecision: ...
 
 
 class DefaultRuntimeGuards:
@@ -107,6 +130,9 @@ class DefaultRuntimeGuards:
     ) -> GuardDecision:
         return GuardDecision()
 
+    def check_abort(self, state: Any) -> GuardDecision:
+        return GuardDecision()
+
 
 class AgentRuntimeGuards:
     """Compatibility guard service over current Agent stop policies.
@@ -125,19 +151,16 @@ class AgentRuntimeGuards:
     def _abort_decision(self, state: Any) -> GuardDecision:
         if not getattr(self.agent, "_abort_flag", False):
             return GuardDecision()
-        step = int(getattr(state, "current_step", 0) or 0)
-        return GuardDecision(
-            action="stop",
-            reason="aborted",
-            message="Understood! Task aborted. I'm ready for your next task.",
-            metadata={
-                "step": step,
-                "user_message": (
-                    "[[AGENT_HINT: Abort]] Stop executing, I don't want the "
-                    "results now and will assign a new task."
-                ),
-            },
-        )
+        return user_abort_decision(int(getattr(state, "current_step", 0) or 0))
+
+    def check_abort(self, state: Any) -> GuardDecision:
+        """Abort-only checkpoint for the moments between step boundaries.
+
+        ``before_step`` sees a Stop only at the top of a step. The loop also
+        asks here right after setup and around its model calls, so a Stop
+        pressed in those windows ends the run instead of being answered first.
+        """
+        return self._abort_decision(state)
 
     def _cost_budget_decision(self, state: Any) -> GuardDecision:
         meter = getattr(getattr(self.agent, "_exec_ctx", None), "budget", None)
