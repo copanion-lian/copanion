@@ -25,6 +25,30 @@
         return typeof window.normalizeInternalUrl === 'function' ? window.normalizeInternalUrl(url) : url;
     }
 
+    // Set while a workspace file is rendered for the side panel: the folder
+    // the file is in, relative to the workspace base. Relative links and
+    // images in the file then point at the files next to it.
+    let fileDir = null;
+    function besideFile(url) {
+        const value = String(url || '');
+        if (fileDir === null || !value || /^[a-z][a-z0-9+.-]*:/i.test(value) || /^[/#?]/.test(value)) return '';
+        const cut = value.search(/[?#]/);
+        const pathPart = cut < 0 ? value : value.slice(0, cut);
+        const rest = cut < 0 ? '' : value.slice(cut);
+        let decoded = pathPart;
+        try { decoded = decodeURIComponent(pathPart); } catch (_) { /* keep it as written */ }
+        const parts = [];
+        for (const part of (fileDir ? fileDir + '/' + decoded : decoded).split('/')) {
+            if (!part || part === '.') continue;
+            if (part === '..') {
+                if (!parts.length) return '';
+                parts.pop();
+            } else parts.push(part);
+        }
+        if (!parts.length) return '';
+        return '/workspace/raw/' + parts.map(encodeURIComponent).join('/') + rest;
+    }
+
     let configured = false;
     function configure() {
         if (configured) return true;
@@ -35,8 +59,8 @@
             // Rewrite URLs before sanitising: the sanitiser drops schemes it
             // does not know (for example "sandbox:/tmp/plot.png").
             walkTokens(token) {
-                if (token.type === 'image' && token.href) token.href = fixImage(token.href);
-                else if (token.type === 'link' && token.href) token.href = fixLink(token.href);
+                if (token.type === 'image' && token.href) token.href = besideFile(token.href) || fixImage(token.href);
+                else if (token.type === 'link' && token.href) token.href = besideFile(token.href) || fixLink(token.href);
             },
             renderer: {
                 html(token) {
@@ -59,6 +83,11 @@
         root.querySelectorAll('a[href]').forEach(a => {
             a.setAttribute('target', '_blank');
             a.setAttribute('rel', 'noopener noreferrer');
+            // A link to another workspace file opens it in the side panel.
+            const match = typeof opts.fileDir === 'string' ? /^\/workspace\/raw\/([^?#]+)/.exec(a.getAttribute('href')) : null;
+            if (match) {
+                try { a.dataset.openFile = decodeURIComponent(match[1]); } catch (_) { /* leave it a plain link */ }
+            }
         });
         root.querySelectorAll('img').forEach(img => {
             img.classList.add(opts.imageClass || 'chat-image');
@@ -98,11 +127,14 @@
         if (!source) return '';
         if (!configure()) return escapeText(source).replace(/\n/g, '<br>');
         let html;
+        fileDir = typeof opts.fileDir === 'string' ? opts.fileDir : null;
         try {
             html = window.marked.parse(source);
         } catch (error) {
             console.warn('Markdown parse failed, showing plain text:', error);
             return escapeText(source).replace(/\n/g, '<br>');
+        } finally {
+            fileDir = null;
         }
         const holder = document.createElement('div');
         holder.appendChild(window.DOMPurify.sanitize(html, {...SANITIZE, RETURN_DOM_FRAGMENT: true}));

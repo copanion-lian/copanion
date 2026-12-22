@@ -98,6 +98,33 @@ def _collapse_nested_workspace(abs_path: str, active_workspace: Optional[str]) -
     return abs_path
 
 
+def _normalize_mutation_path(path: str, base_path: str, active_workspace: Optional[str]) -> str:
+    """Canonical absolute form of a write/delete target.
+
+    ``active_workspace`` must already be validated (see
+    ``_safe_active_workspace``). Shared by the mutating tools and by
+    observers that need to know which file a tool call touched.
+    """
+    if not os.path.isabs(path):
+        return _resolve_relative_path(path, base_path, active_workspace)
+    return _collapse_nested_workspace(os.path.normpath(path), active_workspace)
+
+
+def resolve_mutation_path(path: str, base_path: str, active_workspace: Optional[str] = None) -> str:
+    """Return the absolute path ``write_file`` / ``delete_file`` use for ``path``.
+
+    For callers outside the tools (e.g. the WebUI's file-change
+    notifications) that hold the tool input and the agent's active
+    workspace. ``active_workspace`` is ignored unless it is an existing
+    directory, exactly as the tools do.
+    """
+    return _normalize_mutation_path(
+        path,
+        base_path,
+        _safe_active_workspace(lambda: active_workspace),
+    )
+
+
 class PermissionAwareBaseTool(BaseTool):
     """Base class for path-mutating tools (``write_file`` / ``delete_file``).
 
@@ -145,13 +172,7 @@ class PermissionAwareBaseTool(BaseTool):
         predictable absolute form.
         """
         active_ws = _safe_active_workspace(self._get_active_workspace)
-
-        if not os.path.isabs(path):
-            normalized = _resolve_relative_path(path, self.base_path, active_ws)
-        else:
-            normalized = _collapse_nested_workspace(os.path.normpath(path), active_ws)
-
-        return normalized
+        return _normalize_mutation_path(path, self.base_path, active_ws)
 
     def _enforce_write_policy(self, exec_ctx, normalized_path: str) -> None:
         """Apply the unified WRITE_PERMISSION_LEVEL policy to a single

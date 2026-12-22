@@ -19,7 +19,7 @@
     </script>
     <link rel="icon" type="image/png" href="/chat-static/assets/logo-black.png">
     <link rel="preload" href="/chat-static/vendor/fonts/InstrumentSans-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/chat-static/styles.css?v=20261222f">
+    <link rel="stylesheet" href="/chat-static/styles.css?v=20261222h">
 </head>
 <body>
     <div class="chat-container">
@@ -75,6 +75,10 @@
                     <h1 id="chatTitle">New conversation</h1>
                     <div class="steps-status" id="stepsStatus" aria-live="polite"><span class="status-idle status-quiet">Idle</span></div>
                     <div class="header-actions">
+                        <button class="header-btn" title="Show activity" aria-label="Activity" aria-pressed="false" id="toggleActivityBtn">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4.5 16 3-8H21"/></svg>
+                            <span class="header-count" hidden></span>
+                        </button>
                         <button class="header-btn" onclick="toggleRightPanel()" title="Show side panel" aria-label="Side panel" aria-pressed="false" id="toggleStepsBtn">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M14.5 4v16"/></svg>
                         </button>
@@ -198,35 +202,38 @@
                 </div>
             </main>
 
-            <!-- Right panel: workspace files and the file viewer -->
-            <aside class="right-panel hidden" id="rightPanel" aria-label="Files">
+            <!-- Activity: the plan, subagents and background commands (activity.js) -->
+            <aside class="activity-panel" id="activityPanel" aria-label="Activity" hidden>
+                <div class="activity-header">
+                    <h2>Activity</h2>
+                    <button class="canvas-action-btn" id="closeActivityBtn" title="Close activity" aria-label="Close activity">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                    </button>
+                </div>
+                <div class="activity-list" id="activityList"></div>
+            </aside>
+
+            <!-- Right panel: a tab for each file that is open -->
+            <aside class="right-panel hidden" id="rightPanel" aria-label="Open files">
                 <div class="right-panel-header">
-                    <div class="canvas-tabs" id="canvasTabs" role="tablist">
-                        <button class="canvas-tab active" data-tab="files" role="tab" onclick="switchCanvasTab('files')">Files</button>
-                        <button class="canvas-tab" data-tab="viewer" role="tab" onclick="switchCanvasTab('viewer')">Preview</button>
+                    <!-- preview.js adds one tab per open file -->
+                    <div class="canvas-tabs" id="canvasTabs" role="tablist" aria-label="Open files">
                     </div>
                     <div class="canvas-actions">
-                        <button class="canvas-action-btn" onclick="refreshCanvas()" title="Refresh files" aria-label="Refresh files" id="refreshCanvasBtn" style="display:none">
-                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
-                        </button>
                         <button class="canvas-action-btn" onclick="toggleRightPanel()" title="Close side panel" aria-label="Close panel">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
                         </button>
                     </div>
                 </div>
                 <div class="canvas-body">
-                    <!-- Files tab -->
-                    <div class="canvas-tab-content active" id="canvasFilesTab">
-                        <div class="canvas-context" id="canvasContext">
-                            <span class="canvas-title" id="canvasTitle">Workspace</span>
+                    <!-- No file is open -->
+                    <div class="canvas-tab-content active" id="canvasNoFile">
+                        <div class="canvas-empty">
+                            <p>No file open</p>
+                            <p class="canvas-empty-hint">Click a file Copanion made or mentions to open it here.</p>
                         </div>
-                        <div class="canvas-empty" id="canvasFilesEmpty">
-                            <p>No files yet.</p>
-                            <p class="canvas-empty-hint">Files show up here once Copanion starts working in a folder.</p>
-                        </div>
-                        <div class="file-tree" id="canvasFileTree"></div>
                     </div>
-                    <!-- Preview tab (view / edit / conflict) -->
+                    <!-- An open file (view / edit / conflict) -->
                     <div class="canvas-tab-content" id="canvasViewerTab">
                         <!-- Conflict banner (hidden by default) -->
                         <div class="editor-conflict-banner" id="editorConflictBanner" style="display:none">
@@ -239,6 +246,7 @@
                         <div class="viewer-header" id="viewerHeader" style="display:none">
                             <span class="viewer-filename" id="viewerFilename"></span>
                             <span class="editor-dirty-dot" id="editorDirtyDot" style="display:none" title="Unsaved changes"></span>
+                            <div class="viewer-modes" id="viewerModes" role="group" aria-label="View" hidden></div>
                             <div class="viewer-actions">
                                 <button class="canvas-action-btn editor-mode-btn" id="editorToggleBtn" onclick="toggleEditorMode()" title="Edit file" aria-label="Edit file" style="display:none">
                                     <svg class="icon-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
@@ -247,19 +255,27 @@
                                 <button class="canvas-action-btn editor-save-btn" id="editorSaveBtn" onclick="editorSave()" title="Save (Ctrl+S)" aria-label="Save" style="display:none">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>
                                 </button>
-                                <button class="canvas-action-btn" onclick="copyViewerContent()" title="Copy contents" aria-label="Copy contents">
+                                <button class="canvas-action-btn" id="viewerCopyBtn" onclick="copyViewerContent()" title="Copy contents" aria-label="Copy contents">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                                 </button>
-                                <button class="canvas-action-btn" onclick="downloadViewerFile()" title="Download file" aria-label="Download file">
+                                <button class="canvas-action-btn" id="viewerOpenBtn" title="Open in a new tab" aria-label="Open in a new tab">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>
+                                </button>
+                                <button class="canvas-action-btn" id="viewerDownloadBtn" onclick="downloadViewerFile()" title="Download file" aria-label="Download file">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
                                 </button>
                             </div>
                         </div>
-                        <div class="viewer-content" id="viewerContent">
-                            <div class="canvas-empty">
-                                <p>No file selected.</p>
-                                <p class="canvas-empty-hint">Pick a file from the Files tab to preview or edit it.</p>
-                            </div>
+                        <div class="viewer-content" id="viewerContent"></div>
+                        <div class="viewer-zoom" id="viewerZoom" role="group" aria-label="Zoom" hidden>
+                            <span class="viewer-page" id="viewerPage" hidden></span>
+                            <button type="button" data-zoom="-1" title="Zoom out" aria-label="Zoom out">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>
+                            </button>
+                            <button type="button" data-zoom="0" class="viewer-zoom-level" id="viewerZoomLevel" title="Reset zoom">100%</button>
+                            <button type="button" data-zoom="1" title="Zoom in" aria-label="Zoom in">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                            </button>
                         </div>
                         <!-- CodeMirror editor container (hidden until edit mode) -->
                         <div class="editor-container" id="editorContainer" style="display:none"></div>
@@ -304,9 +320,13 @@
     <script src="/chat-static/vendor/purify.min.js?v=3.5.2"></script>
     <script src="/chat-static/vendor/highlight.min.js?v=11.13.0"></script>
     <script src="/chat-static/tooltip.js?v=20261222f"></script>
-    <script src="/chat-static/markdown.js?v=20261221a"></script>
-    <script src="/chat-static/transcript.js?v=20261221a"></script>
+    <script src="/chat-static/markdown.js?v=20261222a"></script>
+    <script src="/chat-static/transcript.js?v=20261222h"></script>
+    <script src="/chat-static/zoom.js?v=20261223a"></script>
+    <script src="/chat-static/pdf_view.js?v=20261223a"></script>
+    <script src="/chat-static/preview.js?v=20261222h"></script>
+    <script src="/chat-static/activity.js?v=20261222h"></script>
     <script src="/chat-static/ws_recovery.js?v=20260818b"></script>
-    <script src="/chat-static/app.js?v=20261222f"></script>
+    <script src="/chat-static/app.js?v=20261222h"></script>
 </body>
 </html>

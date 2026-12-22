@@ -31,6 +31,8 @@ import os
 import re
 import time
 import uuid
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict
 
@@ -49,6 +51,59 @@ from copanion.utils.config import get_settings
 if TYPE_CHECKING:
     from copanion.core.agent import Agent
     from copanion.core.execution_context import ExecutionContext
+
+
+@dataclass
+class SubagentRun:
+    """One subagent of this process, as the Background tasks pane shows it."""
+
+    child_id: str
+    session_id: str
+    label: str
+    prompt: str
+    started_at: float
+    task: "asyncio.Task[Any]"
+    status: str = "running"  # running | completed | failed | stopped
+    activity: str = ""
+    done: int | None = None
+    total: int | None = None
+    ended_at: float | None = None
+    result: str = ""
+    stopped_by_user: bool = False
+
+
+# The running ones and the last few that ended, oldest first.
+_SUBAGENT_RUNS: "OrderedDict[str, SubagentRun]" = OrderedDict()
+_ENDED_RUNS_KEPT = 50
+_RESULT_CHARS_KEPT = 20_000
+
+
+def subagent_runs() -> list[SubagentRun]:
+    return list(_SUBAGENT_RUNS.values())
+
+
+def find_subagent_run(child_id: str) -> SubagentRun | None:
+    return _SUBAGENT_RUNS.get(child_id)
+
+
+def stop_subagent_run(child_id: str) -> bool:
+    """Stop one subagent and leave its parent running. Safe from any thread."""
+    run = _SUBAGENT_RUNS.get(child_id)
+    if run is None or run.status != "running" or run.task.done():
+        return False
+    run.stopped_by_user = True
+    run.task.get_loop().call_soon_threadsafe(run.task.cancel)
+    return True
+
+
+def _note_subagent_ended(run: SubagentRun, status: str, result: str = "") -> None:
+    run.status = status
+    run.ended_at = time.time()
+    run.activity = ""
+    run.result = result[:_RESULT_CHARS_KEPT]
+    ended = [key for key, value in _SUBAGENT_RUNS.items() if value.status != "running"]
+    for key in ended[:-_ENDED_RUNS_KEPT]:
+        _SUBAGENT_RUNS.pop(key, None)
 
 
 def _compact_progress_text(value: Any, *, limit: int = 120) -> str:
@@ -78,6 +133,7 @@ def _subagent_progress_bridge(
     child: Any,
     *,
     description: str,
+    child_id: str | None = None,
 ) -> tuple[
     Callable[..., None],
     Callable[[Dict[str, Any]], None],
@@ -85,7 +141,7 @@ def _subagent_progress_bridge(
 ]:
     """Build compact child-event forwarding without exposing child content."""
     emitter = getattr(parent_ctx, "on_tool_event", None)
-    child_id = f"subagent-{uuid.uuid4().hex}"
+    child_id = child_id or f"subagent-{uuid.uuid4().hex}"
     label = _compact_progress_text(description or child_id, limit=80)
     current_phase = "starting"
     last_signature: tuple[Any, ...] | None = None
@@ -141,6 +197,11 @@ def _subagent_progress_bridge(
         if signature == last_signature:
             return
         last_signature = signature
+        run = _SUBAGENT_RUNS.get(child_id)
+        if run is not None and status == "running":
+            run.activity = payload["activity"] or current_phase
+            run.done = progress_state.get("completed")
+            run.total = progress_state.get("total")
         try:
             emitter(payload)
         except Exception:
@@ -471,22 +532,46 @@ class AgentTool(BaseTool):
                     parent_meter,
                     config.max_cost_fraction,
                 )
+        child_id = f"subagent-{uuid.uuid4().hex}"
         publish_progress, observe_progress, terminal_state = _subagent_progress_bridge(
             parent_ctx,
             child,
             description=description,
+            child_id=child_id,
         )
         register_observer = getattr(child, "register_event_observer", None)
         if callable(register_observer):
             register_observer(observe_progress)
+        # A task of its own, so that this subagent can be stopped alone. When
+        # the parent is stopped, waiting for it here cancels it as well.
+        run = SubagentRun(
+            child_id=child_id,
+            session_id=str(parent_session or ""),
+            label=_compact_progress_text(description or prompt, limit=120),
+            prompt=prompt,
+            started_at=time.time(),
+            task=asyncio.ensure_future(child.run(framed_prompt)),
+        )
+        _SUBAGENT_RUNS[child_id] = run
         publish_progress()
         try:
-            result = await child.run(framed_prompt)
+            result = await run.task
         except asyncio.CancelledError:
             publish_progress(status="stopped", activity="stopped")
+            _note_subagent_ended(run, "stopped")
+            parent_task = asyncio.current_task()
+            # Task.cancelling() is there from Python 3.11 on.
+            cancelling = getattr(parent_task, "cancelling", None)
+            if run.stopped_by_user and not (cancelling and cancelling()):
+                return (
+                    "The user stopped this sub-agent before it finished, so "
+                    "there is no result. Do not start it again unless the "
+                    "user asks; carry on without it, or say what is missing."
+                )
             raise
         except Exception as e:
             publish_progress(status="failed", activity="failed")
+            _note_subagent_ended(run, "failed", str(e))
             logger.bind(
                 subsystem="subagent",
                 read_only=read_only,
@@ -495,6 +580,7 @@ class AgentTool(BaseTool):
             raise ToolExecutionError(f"subagent error: {e}")
         if not terminal_state.get("status"):
             publish_progress(status="completed", activity="completed")
+        _note_subagent_ended(run, terminal_state["status"] or "completed", str(result or ""))
 
         try:
             child_telemetry = child._exec_ctx.metadata.get("run_telemetry") or {}

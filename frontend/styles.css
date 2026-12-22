@@ -297,12 +297,6 @@ a { color: inherit; }
 .header-btn svg { width: 17px; height: 17px; }
 .header-btn:hover { background: var(--surface-hover); color: var(--text-0); }
 .header-btn[aria-pressed="true"] { background: var(--bg-2); color: var(--text-0); }
-/* A small dot on the panel button when files exist but the panel is closed. */
-.header-btn.has-files::after {
-    content: ''; position: absolute; top: 5px; right: 5px;
-    width: 6px; height: 6px; border-radius: 50%; background: var(--primary);
-}
-
 /* The empty state has no thread yet: quiet the header and centre the page. */
 .chat-main:has(.welcome-message) .chat-header h1,
 .chat-main:has(.welcome-message) .steps-status { opacity: 0; }
@@ -837,25 +831,65 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .tooltip[hidden] { display: none; }
 
 /* ================================================================
-   RIGHT PANEL: workspace files and the file viewer
+   RIGHT PANEL: a tab for each open file
    ================================================================ */
 .right-panel {
+    position: relative;
     /* As wide as it would like to be (--panel-width, where something sets
        one), but never so wide that the chat column falls under its minimum. */
-    width: max(var(--panel-min-width), min(var(--panel-width, min(520px, 42vw)), calc(100vw - var(--sidebar-width) - var(--chat-min-width))));
+    width: max(var(--panel-min-width), min(var(--panel-width, min(600px, 44vw)), calc(100vw - var(--sidebar-width) - var(--chat-min-width))));
     flex: none;
     display: flex; flex-direction: column; min-width: 0;
     background: var(--bg-0); border-left: 1px solid var(--border);
     transition: width var(--t-slow), opacity var(--t-base), visibility var(--t-slow);
 }
 .right-panel.hidden { width: 0; opacity: 0; overflow: hidden; border-left: 0; visibility: hidden; }
+/* Drag the left edge to give a preview more room; double-click resets. The
+   handle lies on the panel's border and inside it, never over the chat
+   column, whose scrollbar ends right there. */
+.right-panel-resizer {
+    position: absolute; top: 0; bottom: 0; left: -1px; width: 8px; z-index: 5;
+    cursor: col-resize; touch-action: none;
+}
+.right-panel-resizer::after {
+    content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 2px;
+    background: var(--primary); opacity: 0; transition: opacity var(--t-fast);
+}
+.right-panel-resizer:hover::after, .right-panel-resizer:focus-visible::after,
+.is-resizing-panel .right-panel-resizer::after { opacity: .55; }
+.right-panel-resizer:focus-visible { outline: 0; }
+.right-panel.hidden .right-panel-resizer { display: none; }
+/* From 1013 px (sidebar 252 + chat column 400 + panel 360) the panel has a
+   column of its own beside the chat column: it takes the width it was dragged
+   to, and never so much that the chat column is left with under 400 px.
+   Below that there is no column to resize, so there is no handle. */
+@media (min-width: 1013px) {
+    .right-panel { max-width: calc(100vw - var(--sidebar-width) - var(--chat-min-width, 400px)); }
+    .right-panel.is-sized:not(.hidden) { width: var(--panel-width); }
+}
+@media (max-width: 1012px) {
+    .right-panel-resizer { display: none; }
+}
+.is-resizing-panel { cursor: col-resize; user-select: none; }
+.is-resizing-panel .right-panel { transition: none; }
+/* A frame under the pointer would swallow the drag. */
+.is-resizing-panel iframe { pointer-events: none; }
 
 .right-panel-header {
     flex: none; height: 48px; padding: 0 8px 0 12px;
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     border-bottom: 1px solid var(--border);
 }
-.canvas-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; }
+.canvas-tabs {
+    display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0;
+    overflow-x: auto; scrollbar-width: none; scroll-padding-inline: 28px;
+}
+.canvas-tabs::-webkit-scrollbar { display: none; }
+/* When the tabs do not fit, the strip scrolls sideways: fade the edge that hides some. */
+.canvas-tabs[data-more] { -webkit-mask-image: var(--tabs-fade); mask-image: var(--tabs-fade); }
+.canvas-tabs[data-more="before"] { --tabs-fade: linear-gradient(to right, transparent, #000 28px); }
+.canvas-tabs[data-more="after"] { --tabs-fade: linear-gradient(to left, transparent, #000 28px); }
+.canvas-tabs[data-more="both"] { --tabs-fade: linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent); }
 .canvas-tab {
     height: 30px; padding: 0 11px; border-radius: 8px;
     display: inline-flex; align-items: center; gap: 6px;
@@ -864,6 +898,24 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 }
 .canvas-tab:hover { color: var(--text-0); background: var(--surface-hover); }
 .canvas-tab.active { background: var(--bg-2); color: var(--text-0); font-weight: 500; }
+.canvas-tab { flex: none; }
+/* One tab per open file: its name, a dot when it changed behind your back,
+   and a close button that shows on hover or when the tab is in front. */
+.file-tab { padding: 0; gap: 0; max-width: 190px; }
+.file-tab-open {
+    display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 100%;
+    padding: 0 4px 0 11px; color: inherit; font: inherit;
+}
+.file-tab-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.file-tab-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--primary); }
+.file-tab-close {
+    width: 20px; height: 20px; margin-right: 5px; flex: none; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--text-2); opacity: 0; transition: opacity var(--t-fast), background var(--t-fast), color var(--t-fast);
+}
+.file-tab-close svg { width: 12px; height: 12px; }
+.file-tab:hover .file-tab-close, .file-tab.active .file-tab-close, .file-tab-close:focus-visible { opacity: 1; }
+.file-tab-close:hover { background: var(--bg-3); color: var(--text-0); }
 .canvas-actions, .viewer-actions { display: flex; gap: 2px; flex: none; }
 .canvas-action-btn {
     width: 30px; height: 30px; border-radius: 8px;
@@ -878,41 +930,189 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .canvas-tab-content { display: none; flex: 1; min-height: 0; overflow-y: auto; }
 .canvas-tab-content.active { display: flex; flex-direction: column; }
 
-.canvas-context { flex: none; padding: 12px 16px 4px; min-width: 0; }
-.canvas-title { display: block; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Activity (activity.js): the plan and the background tasks. */
+.header-count { color: var(--primary); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.header-count[hidden] { display: none; }
+.activity-panel {
+    flex: none; width: 340px; min-width: 0; display: flex; flex-direction: column;
+    background: var(--bg-0); border-left: 1px solid var(--border);
+}
+.activity-panel[hidden] { display: none; }
+.activity-header { flex: none; height: 48px; padding: 0 8px 0 16px; display: flex; align-items: center; justify-content: space-between; }
+.activity-header h2 { font-size: 13px; font-weight: 500; }
+.activity-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px 16px; }
+.activity-list h3 { padding: 6px 8px 5px; font-size: 12px; font-weight: 500; color: var(--text-2); }
+.activity-list ul + h3, .activity-plan + h3 { margin-top: 14px; }
+.activity-count { margin-left: 4px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.activity-plan { display: flex; flex-direction: column; gap: 5px; padding: 0 8px; font-size: 13px; }
+.activity-list ul { list-style: none; }
+.activity-empty { max-width: 40ch; padding: 2px 8px 10px; font-size: 12.5px; color: var(--text-2); }
+.activity-more + h3 { margin-top: 14px; }
+.activity-row { width: 100%; min-width: 0; display: flex; align-items: flex-start; gap: 9px; padding: 6px 8px; border-radius: var(--r-sm); text-align: left; color: inherit; text-decoration: none; transition: background var(--t-fast); }
+.activity-row:hover { background: var(--surface-hover); }
+.activity-more { margin: 2px 0 0; padding: 4px 8px; border-radius: var(--r-sm); font-size: 12px; color: var(--text-1); }
+.activity-more:hover { background: var(--surface-hover); color: var(--text-0); }
+.task-row { display: flex; align-items: center; gap: 2px; border-radius: var(--r-sm); transition: background var(--t-fast); }
+.task-row:hover { background: var(--surface-hover); }
+.task-open { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 9px; padding: 7px 4px 7px 8px; border-radius: var(--r-sm); text-align: left; }
+.task-icon { flex: none; width: 16px; height: 16px; margin-top: 1px; color: var(--text-2); }
+.task-icon svg { display: block; width: 16px; height: 16px; }
+.task[data-status="running"] .task-icon { color: var(--primary); }
+.task[data-status="failed"] .task-icon { color: var(--error); }
+.task-text { min-width: 0; flex: 1; display: block; }
+.task-title, .task-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-title { font-size: 13px; line-height: 18px; color: var(--text-0); }
+.task-title.is-command { font-family: var(--font-mono); font-size: 12px; }
+.task:not([data-status="running"]) .task-title { color: var(--text-1); }
+.task-meta { font-size: 12px; line-height: 17px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.task[data-status="failed"] .task-row .task-meta { color: var(--error); }
+.task-stop { flex: none; width: 30px; height: 30px; margin-right: 4px; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: var(--text-2); transition: background var(--t-fast), color var(--t-fast); }
+.task-stop svg { width: 21px; height: 21px; }
+.task-stop:hover { background: var(--error-muted); color: var(--error); }
+.task-stop:disabled { opacity: .4; pointer-events: none; }
+.task-detail { padding: 2px 8px 10px 33px; }
+.task-detail h4 { margin: 6px 0 4px; font-size: 12px; font-weight: 500; color: var(--text-2); }
+.task-detail p { font-size: 12.5px; color: var(--text-2); }
+.task-detail pre { padding: 8px 10px; border-radius: var(--r-sm); background: var(--code-bg); font: 12px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; overscroll-behavior: contain; }
+.task-input { max-height: 120px; }
+.task-output { max-height: 300px; }
+
 .canvas-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 40px 28px; text-align: center; color: var(--text-1); font-size: 13.5px; }
 .canvas-empty-hint { color: var(--text-2); font-size: 12.5px; max-width: 30ch; }
-
-.file-tree { padding: 2px 8px 12px; }
-.file-tree:empty { display: none; }
-.file-tree-item, .file-tree-dir-label {
-    display: flex; align-items: center; gap: 7px;
-    padding: 5px 8px; border-radius: 7px;
-    font-size: 13px; color: var(--text-1); cursor: pointer; user-select: none;
-    transition: background var(--t-fast), color var(--t-fast);
-}
-.file-tree-item:hover, .file-tree-dir-label:hover { background: var(--surface-hover); color: var(--text-0); }
-.file-tree-item.active { background: var(--bg-2); color: var(--text-0); }
-.file-tree-item svg, .file-tree-dir-label svg { width: 14px; height: 14px; flex: none; color: var(--text-2); }
-.file-tree-dir-label .ft-caret { width: 11px; height: 11px; }
-.ft-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ft-size, .ft-count { flex: none; font-size: 11.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 
 /* Viewer */
 .viewer-header {
     flex: none; align-items: center; justify-content: space-between; gap: 8px;
     padding: 6px 8px 6px 16px; border-bottom: 1px solid var(--border);
 }
-.viewer-filename { min-width: 0; font-family: var(--font-mono); font-size: 12.5px; color: var(--text-0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-filename { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 12.5px; color: var(--text-0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-dir { color: var(--text-2); }
 .viewer-actions { margin-left: auto; }
-.viewer-content { flex: 1; min-height: 0; overflow: auto; padding: 18px 22px; display: flex; flex-direction: column; }
+.viewer-actions [hidden], .viewer-modes[hidden] { display: none; }
+/* Rendered or source, for the kinds of file that have both. */
+.viewer-modes { display: inline-flex; flex: none; padding: 2px; border-radius: 9px; background: var(--bg-2); }
+.viewer-modes button {
+    height: 24px; padding: 0 10px; border-radius: 7px;
+    color: var(--text-1); font-size: 12px;
+    transition: background var(--t-fast), color var(--t-fast);
+}
+.viewer-modes button:hover { color: var(--text-0); }
+.viewer-modes button[aria-pressed="true"] { background: var(--surface); color: var(--text-0); box-shadow: var(--shadow-sm); }
+.viewer-header.is-editing .viewer-modes { display: none; }
+
+.viewer-content { flex: 1; min-height: 0; overflow: auto; padding: 22px 26px 32px; display: flex; flex-direction: column; }
 .viewer-content .rendered-md { font-size: 14.5px; }
-.viewer-content .raw-code { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; color: var(--text-0); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
-.viewer-image-container { flex: 1; display: flex; align-items: center; justify-content: center; overflow: auto; }
-.viewer-image { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); }
-.viewer-content:has(.viewer-pdf-container) { padding: 0; }
-.viewer-pdf-container { flex: 1; display: flex; min-height: 0; }
-.viewer-pdf { width: 100%; height: 100%; border: 0; }
+.viewer-content[data-view="code"] { padding: 12px 0 28px; }
+.viewer-content[data-view="html"], .viewer-content[data-view="pdf"] { padding: 0; overflow: hidden; }
+.viewer-content[data-view="pdf"] { background: var(--bg-1); }
+.viewer-content[data-view="image"], .viewer-content[data-view="svg"] { background: var(--bg-1); }
+.viewer-content[data-view="table"] { padding: 0 0 20px; }
+.viewer-notice {
+    flex: none; margin: 0 0 14px; padding: 8px 12px; border-radius: 9px;
+    background: var(--bg-2); color: var(--text-1); font-size: 12.5px;
+}
+.viewer-content[data-view="code"] .viewer-notice, .viewer-content[data-view="table"] .viewer-notice { margin: 4px 16px 12px; }
+.viewer-button {
+    display: inline-flex; align-items: center; height: 30px; margin-top: 12px; padding: 0 13px;
+    border: 1px solid var(--border-hover); border-radius: 9px;
+    color: var(--text-0); font-size: 13px; text-decoration: none;
+    transition: background var(--t-fast);
+}
+.viewer-button:hover { background: var(--surface-hover); }
+.viewer-offer { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+
+/* Source with line numbers. The numbers stay put while long lines scroll. */
+.code-view { display: flex; align-items: flex-start; min-width: max-content; }
+.code-gutter, .code-lines {
+    margin: 0; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; tab-size: 4;
+}
+.code-gutter {
+    position: sticky; left: 0; flex: none; min-width: 3.2em; padding: 0 12px 0 16px;
+    background: var(--bg-0); color: var(--text-2); text-align: right; user-select: none;
+    font-variant-numeric: tabular-nums;
+}
+.code-lines { flex: 1; padding: 0 28px 0 4px; color: var(--text-0); white-space: pre; }
+.code-lines code { font: inherit; background: none; padding: 0; }
+
+/* A page fills the pane. Pages are written for a white canvas. */
+.viewer-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: #fff; transform-origin: 0 0; }
+/* A PDF drawn by pdf.js, which wants its scroller absolutely positioned. */
+.pdf-view { position: relative; flex: 1; min-height: 0; }
+.pdf-scroll { position: absolute; inset: 0; overflow: auto; outline: 0; }
+.pdf-scroll .pdfViewer { padding: 12px 0 28px; }
+.pdf-scroll .page {
+    --user-unit: 1; --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+    --scale-round-x: 1px; --scale-round-y: 1px;
+    position: relative; direction: ltr; margin: 0 auto 12px;
+    background: #fff; box-shadow: var(--shadow-md);
+}
+.pdf-scroll .page:last-child { margin-bottom: 0; }
+.pdf-scroll .canvasWrapper { width: 100%; height: 100%; overflow: hidden; }
+.pdf-scroll .canvasWrapper canvas { position: absolute; top: 0; left: 0; display: block; width: 100%; height: 100%; contain: content; }
+/* The text lies over the drawn page, unseen, so it can be selected and found. */
+.pdf-scroll .textLayer {
+    --min-font-size: 1; --min-font-size-inv: calc(1 / var(--min-font-size));
+    --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+    position: absolute; inset: 0; z-index: 0; overflow: clip; transform-origin: 0 0;
+    text-align: initial; line-height: 1; letter-spacing: normal; word-spacing: normal;
+    text-size-adjust: none; forced-color-adjust: none; color-scheme: only light;
+}
+.pdf-scroll .textLayer :is(span, br) { position: absolute; color: transparent; white-space: pre; cursor: text; transform-origin: 0 0; }
+.pdf-scroll .textLayer > :not(.markedContent), .pdf-scroll .textLayer .markedContent span:not(.markedContent) {
+    --font-height: 0; --scale-x: 1; --rotate: 0deg; z-index: 1;
+    font-size: calc(var(--text-scale-factor) * var(--font-height));
+    transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.pdf-scroll .textLayer .markedContent { display: contents; }
+.pdf-scroll .textLayer ::selection { background: rgba(60, 120, 255, .28); color: transparent; }
+.pdf-scroll .textLayer br::selection { background: transparent; }
+.pdf-scroll .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; user-select: none; }
+.pdf-scroll .textLayer.selecting .endOfContent { top: 0; }
+/* Links. Notes and form fields are drawn with the page. */
+.pdf-scroll .annotationLayer { position: absolute; top: 0; left: 0; pointer-events: none; transform-origin: 0 0; }
+.pdf-scroll .annotationLayer section { position: absolute; box-sizing: border-box; transform-origin: 0 0; }
+.pdf-scroll .annotationLayer section:not(.linkAnnotation) { display: none; }
+.pdf-scroll .annotationLayer .linkAnnotation > a { position: absolute; inset: 0; pointer-events: auto; }
+.pdf-scroll .annotationLayer .linkAnnotation > a:hover { background: rgba(255, 220, 0, .22); }
+.pdf-scroll [data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.pdf-scroll [data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.pdf-scroll [data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+/* Zoom, and the page of a PDF: over the corner of the file while the pointer
+   is on it. Touch screens zoom with their own pinch. */
+#canvasViewerTab { position: relative; }
+.viewer-zoom {
+    position: absolute; right: 18px; bottom: 16px; z-index: 3;
+    display: flex; align-items: center; height: 32px; padding: 0 4px;
+    border: 1px solid var(--border-hover); border-radius: 10px;
+    background: var(--surface); color: var(--text-1); box-shadow: var(--shadow-md);
+    font-size: 12px; font-variant-numeric: tabular-nums;
+    opacity: 0; transition: opacity var(--t-base);
+}
+.viewer-zoom[hidden], .viewer-zoom [hidden], .viewer-header.is-editing ~ .viewer-zoom { display: none; }
+#canvasViewerTab:hover > .viewer-zoom, .viewer-zoom:focus-within, .viewer-zoom.is-on { opacity: 1; }
+.viewer-zoom button {
+    height: 24px; min-width: 26px; border-radius: 7px; color: inherit; font: inherit;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background var(--t-fast), color var(--t-fast);
+}
+.viewer-zoom button:hover { background: var(--surface-hover); color: var(--text-0); }
+.viewer-zoom svg { width: 13px; height: 13px; }
+.viewer-zoom .viewer-zoom-level { min-width: 44px; }
+.viewer-page { padding: 0 10px 0 8px; margin-right: 4px; border-right: 1px solid var(--border); white-space: nowrap; }
+.viewer-page:empty { display: none; }
+@media (hover: none) { .viewer-zoom { display: none; } }
+.viewer-image-container { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }
+.viewer-image { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-0); }
+.viewer-media { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 0; }
+.viewer-media video { max-width: 100%; max-height: 100%; border-radius: 10px; background: #000; }
+.viewer-media audio { width: min(420px, 100%); }
+.viewer-table table { border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.viewer-table th, .viewer-table td {
+    padding: 6px 14px; border-bottom: 1px solid var(--border);
+    text-align: left; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis;
+}
+.viewer-table th { position: sticky; top: 0; background: var(--bg-0); color: var(--text-1); font-weight: 500; box-shadow: 0 1px 0 var(--border-hover); }
+.viewer-table th:first-child, .viewer-table td:first-child { padding-left: 22px; }
 
 /* Editor */
 .editor-container { flex: 1; min-height: 0; overflow: hidden; flex-direction: column; background: var(--bg-0); }
@@ -972,6 +1172,39 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 [data-theme="light"] .iai-widget-status.is-complete { color: #15803d; }
 .iai-widget-status.is-error { color: var(--error); }
 @media (max-width: 520px) { .iai-widget-header { padding: 20px; } .iai-widget-header h3 { font-size: 23px; } }
+
+/* Files a turn produced, offered under its reply; each opens in the side panel. */
+.message-files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.file-chip {
+    display: inline-flex; align-items: center; gap: 7px; max-width: 100%; height: 32px; padding: 0 12px 0 10px;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+    color: var(--text-0); font-size: 13px;
+    transition: background var(--t-fast), border-color var(--t-fast);
+}
+.file-chip:hover { background: var(--surface-hover); border-color: var(--border-hover); }
+.file-chip svg { width: 14px; height: 14px; flex: none; color: var(--text-2); }
+.file-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip-more { padding: 0 12px; color: var(--text-1); }
+/* A file name in the text that is a real file in the workspace opens that
+   file, and reads like any other link. */
+.message-content code.file-ref, .message-content a.file-ref { cursor: pointer; }
+.message-content code.file-ref {
+    color: var(--primary);
+    text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--primary) 35%, transparent);
+    text-underline-offset: 3px;
+    transition: text-decoration-color var(--t-fast);
+}
+.message-content code.file-ref:hover { text-decoration-color: currentColor; }
+/* In the work log: open the file a read or write was about. A path too long
+   for the thread is cut short here; the button's title has all of it. */
+.tl-open-file {
+    display: block; width: fit-content; max-width: 100%; height: 26px; margin: 0 0 8px; padding: 0 10px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    border: 1px solid var(--border); border-radius: 8px;
+    color: var(--text-0); font-size: 12px; line-height: 24px;
+    transition: background var(--t-fast), border-color var(--t-fast);
+}
+.tl-open-file:hover { background: var(--surface-hover); border-color: var(--border-hover); }
 
 /* Download link attached to a progress report */
 .report-download { margin-top: 10px; }
@@ -1097,6 +1330,7 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 @media (max-width: 1012px) {
     .right-panel { position: fixed; top: 0; right: 0; bottom: 0; left: var(--sidebar-width); width: auto; z-index: 60; }
     .right-panel.hidden { display: none; }
+    .activity-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 100%); z-index: 60; box-shadow: var(--shadow-lg); }
 }
 @media (max-width: 860px) {
     .sidebar { display: none; }

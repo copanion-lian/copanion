@@ -28,12 +28,15 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from loguru import logger
+
+from copanion.api.workspace_preview import RefuseSandboxedPages
 
 
 # ─── Configuration ────────────────────────────────────────────────────
@@ -451,6 +454,68 @@ def get_user_id(request: Request | WebSocket) -> str:
     return "default"
 
 
+# ─── HTTP proxy helpers ───────────────────────────────────────────────
+# Headers that describe the gateway-worker connection rather than the payload.
+# The gateway's own server sets the right ones for the client connection.
+_HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+})
+
+
+def _worker_url(port: int, path: str, query: str = "") -> str:
+    """URL of ``path`` on a worker, with the path percent-encoded again.
+
+    ``path`` is the already-decoded route parameter. Sent as is, a ``#`` or
+    ``?`` in a file name would start a fragment or a query on the way to the
+    worker, and a name containing ``%41`` would be decoded a second time.
+    """
+    url = f"http://{WORKER_HOST}:{port}/{quote(path, safe='/')}"
+    return f"{url}?{query}" if query else url
+
+
+def _worker_response_headers(upstream: httpx.Response) -> list[tuple[bytes, bytes]]:
+    """Every header the worker sent, repeats included, minus connection-level ones."""
+    return [
+        (name.lower(), value)
+        for name, value in upstream.headers.raw
+        if name.lower().decode("latin-1") not in _HOP_BY_HOP_HEADERS
+    ]
+
+
+async def _close_worker_exchange(upstream: httpx.Response, client: httpx.AsyncClient) -> None:
+    try:
+        await upstream.aclose()
+    finally:
+        await client.aclose()
+
+
+async def _relay_worker_body(upstream: httpx.Response, client: httpx.AsyncClient):
+    """Yield the worker's body as it arrives, then release the connection.
+
+    Bytes are passed on exactly as received (no decompression), so the worker's
+    Content-Length and Content-Encoding stay true for what the client gets.
+    """
+    try:
+        async for chunk in upstream.aiter_raw():
+            yield chunk
+    except httpx.HTTPError as exc:
+        # Headers are already out, so this cannot become a 502 any more. Let
+        # the request fail rather than end as if the body were complete.
+        logger.warning(f"Worker response ended early: {exc!r}")
+        raise
+    finally:
+        # Also reached when the client goes away mid-download. Shielded so the
+        # cancellation that stops the relay cannot interrupt the close.
+        await asyncio.shield(_close_worker_exchange(upstream, client))
+
+
 # ─── Waiting Page HTML ────────────────────────────────────────────────
 def make_waiting_page(display_name: str, status: str = "starting", error_msg: str = "") -> str:
     """The page a user sees while their worker starts.
@@ -591,6 +656,7 @@ def create_gateway_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(RefuseSandboxedPages)
 
     @app.middleware("http")
     async def disable_frontend_cache(request: Request, call_next):
@@ -876,42 +942,49 @@ def create_gateway_app() -> FastAPI:
 
         worker.touch()
 
-        # Build target URL
-        target_url = f"http://{WORKER_HOST}:{worker.port}/{path}"
-        if request.url.query:
-            target_url += f"?{request.url.query}"
+        target_url = _worker_url(worker.port, path, request.url.query)
 
-        # Proxy the request
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as client:
-            try:
-                body = await request.body()
-                headers = dict(request.headers)
-                # Remove host header (will be wrong for backend)
-                headers.pop("host", None)
+        # Proxy the request. The worker's response is relayed as it arrives
+        # rather than read into memory first, so a large file or a long
+        # stream costs the gateway one chunk at a time.
+        client = httpx.AsyncClient(timeout=httpx.Timeout(300.0))
+        upstream: Optional[httpx.Response] = None
+        try:
+            body = await request.body()
+            headers = dict(request.headers)
+            # Remove host header (will be wrong for backend)
+            headers.pop("host", None)
 
-                resp = await client.request(
+            upstream = await client.send(
+                client.build_request(
                     method=request.method,
                     url=target_url,
                     headers=headers,
                     content=body,
-                )
+                ),
+                stream=True,
+            )
+        except httpx.ConnectError:
+            return JSONResponse(
+                {"error": "Worker is not reachable"},
+                status_code=502,
+            )
+        except Exception as e:
+            return JSONResponse(
+                {"error": f"Proxy error: {str(e)}"},
+                status_code=502,
+            )
+        finally:
+            if upstream is None:
+                await client.aclose()
 
-                # Forward response
-                return Response(
-                    content=resp.content,
-                    status_code=resp.status_code,
-                    headers=dict(resp.headers),
-                )
-            except httpx.ConnectError:
-                return JSONResponse(
-                    {"error": "Worker is not reachable"},
-                    status_code=502,
-                )
-            except Exception as e:
-                return JSONResponse(
-                    {"error": f"Proxy error: {str(e)}"},
-                    status_code=502,
-                )
+        # Forward response
+        response = StreamingResponse(
+            _relay_worker_body(upstream, client),
+            status_code=upstream.status_code,
+        )
+        response.raw_headers = _worker_response_headers(upstream)
+        return response
 
     return app
 

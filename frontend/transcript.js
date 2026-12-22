@@ -183,7 +183,7 @@
         lookup_workspaces: ['workspace', 'Looked up workspaces', 'Looking up workspaces', none],
         list_workspaces: ['workspace', 'Listed workspaces', 'Listing workspaces', none],
         grant_write_access: ['workspace', 'Asked for write access to', 'Asking for write access', i => shortPath(path(i))],
-        open_canvas: ['workspace', 'Opened the files panel', 'Opening the files panel', none],
+        open_canvas: ['workspace', 'Opened the workspace', 'Opening the workspace', none],
         register_artifact: ['artifact', 'Registered an artifact', 'Registering an artifact', i => shortPath(first(i, ['path', 'name']))],
         list_artifacts: ['artifact', 'Listed artifacts', 'Listing artifacts', none],
         analyze_artifact: ['artifact', 'Analyzed an artifact', 'Analyzing an artifact', i => shortPath(first(i, ['path', 'name']))],
@@ -214,6 +214,8 @@
         other: ['used a tool', n => `used ${n} tools`, 'using a tool'],
     };
     const DISTINCT_TARGETS = new Set(['read', 'write', 'delete']);
+    // Calls whose target is a file worth opening from the log.
+    const OPENABLE = new Set(['read_file', 'write_file']);
 
     function describe(name, input) {
         const spec = TOOLS[name];
@@ -294,6 +296,12 @@
         const info = describe(entry.name, entry.input);
         const args = entry.input || {};
         let html = '';
+        // A file that was read or written can be opened in the side panel
+        // (preview.js handles the click).
+        const file = OPENABLE.has(entry.name) && entry.status !== 'error' ? path(args) : '';
+        if (file && window.Preview) {
+            html += `<button type="button" class="tl-open-file" data-tool-path="${esc(file)}" title="${esc(file)}">Open ${esc(shortPath(file))}</button>`;
+        }
         if (info.category === 'command' && first(args, ['command', 'cmd'])) {
             html += `<div class="tl-io-label">Command</div><pre class="tl-io">${esc(first(args, ['command', 'cmd']))}</pre>`;
         } else if (entry.name === 'write_file' && typeof args.content === 'string') {
