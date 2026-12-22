@@ -43,7 +43,8 @@ def test_open_panel_leaves_the_chat_column_400px_or_covers_it():
                 return found
 
             # Side by side: the panel gives way before the chat column does.
-            for width, panel_width in ((1400, 520), (1280, 520), (1124, 472), (1100, 448), (1013, 361)):
+            # Its usual width is 600 px or 44% of the window, whichever is less.
+            for width, panel_width in ((1400, 600), (1280, 563), (1124, 472), (1100, 448), (1013, 361)):
                 found = boxes(width)
                 assert abs(found["panel"]["width"] - panel_width) <= 1, (width, found["panel"])
                 assert found["chat"]["width"] >= 399.5, (width, found["chat"])

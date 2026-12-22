@@ -26,6 +26,28 @@ from loguru import logger
 from copanion.core.fragments import FragmentKind
 from copanion.core.time_awareness import render_time_hints
 
+PROGRESS_NOTES_GUIDANCE = """## Progress Notes While You Work
+The user can follow your work as it happens. Text you write in the same turn as tool
+calls is shown to them as a short progress note between the commands you run; the tool
+calls themselves appear only as one-line summaries. Without notes they see a bare list
+of commands, so write them:
+- At the start, in the turn with your first tool call, say in one or two plain sentences
+  what you are about to do.
+- After that, write a note whenever you move to a new phase of the work or a result
+  changes what you will do next: what you just found, then what you will do now.
+  Example: "The export works for 3 rows. Next I'll check what happens when the target
+  folder is missing."
+- In between, stay quiet. A run of routine calls needs no commentary, and a note should
+  not repeat the previous note or paste tool output. As a rough guide, a task of about
+  ten tool calls has two to four notes.
+- Write it for the user, in the user's language: full sentences, no labels such as
+  "THINK:" or "Step 3:", and a plain description instead of a tool name where one works.
+- A note is not the final answer. Keep conclusions, deliverable lists and download links
+  for your final response, and keep using `response_to_human` or `ask_human` for anything
+  the user must not miss or has to answer.
+
+"""
+
 
 def _is_azure_blob_mount(path: str) -> bool:
     """Return whether *path* is backed by an Azure Blob FUSE mount.
@@ -279,6 +301,20 @@ class PromptMixin:
             lines.append(f"\nLast synthesis artifact: `{last_synthesis}`")
         return "\n".join(lines)
 
+    def _progress_notes_guidance(self) -> str:
+        """Ask for notes between tool calls where someone sees them.
+
+        The web page and the CLI show them. Chat channels deliver only the
+        result, and a sub-agent reports to its parent. Both facts hold for a
+        whole session, so the system prompt stays stable.
+        """
+        if getattr(getattr(self, "_exec_ctx", None), "subagent_depth", 0):
+            return ""
+        info = getattr(getattr(self, "context", None), "channel_info", None)
+        if isinstance(info, dict) and str(info.get("channel") or "cli").lower() != "cli":
+            return ""
+        return PROGRESS_NOTES_GUIDANCE
+
     def _build_system_prompt(self, soul_context: str = "", constitution_context: str = "") -> str:
         """Build the cacheable system prompt.
 
@@ -346,7 +382,7 @@ For each step, you MUST follow this pattern:
 2. **ACT**: Use tools to gather information or take actions
 3. **REFLECT**: Evaluate the results - did you get what you needed? What's missing?
 
-## Assess  -> Plan  -> Act
+{self._progress_notes_guidance()}## Assess  -> Plan  -> Act
 Before your first tool call, assess the task's complexity:
 - **Simple** (1-2 tool calls, clear single action  - e.g. weather check, quick lookup, greeting): act directly.
 - **Multi-step** (3+ steps, multiple actions or information sources needed): call `plan_task`
