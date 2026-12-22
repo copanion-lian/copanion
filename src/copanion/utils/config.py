@@ -502,6 +502,11 @@ class Settings(BaseSettings):
     api_port: int = 8000
     api_workers: int = 4
     api_reload: bool = False
+    # Models offered by the WebUI model picker: comma-separated ids or globs
+    # (e.g. "gpt-5.4,gpt-5.4-mini,claude-*"). Empty = every chat model the
+    # endpoint lists. Ids spelled out in full are offered even if it does not
+    # list them (Azure never lists deployments). OPENAI_MODEL is always offered.
+    webui_models: str = ""
     research_viewer_enabled: bool = True  # Read-only links for recognized research workspaces
 
     # Logging Configuration

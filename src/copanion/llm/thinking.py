@@ -30,12 +30,29 @@ loop stays provider-agnostic.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, Literal, Optional
 
 
 ThinkingMode = Literal["disabled", "enabled", "adaptive"]
 ReasoningEffort = Literal["low", "medium", "high", "xhigh"]
+
+# An effort name as a provider spells it (``none``, ``minimal``, ``max``, ...).
+# Providers add levels over time and differ per model, so a run may ask for
+# any name its model's own list offers; the shape is all that is checked here.
+_PROVIDER_EFFORT = re.compile(r"[a-z][a-z0-9_-]{0,23}")
+# Names with a meaning of their own in ``AGENT_REASONING_EFFORT``.
+_RESERVED_EFFORTS = frozenset({"disabled", "off", "adaptive"})
+
+
+def is_provider_effort(value: Any) -> bool:
+    """True for a string that can be sent as a provider effort value."""
+    return (
+        isinstance(value, str)
+        and value not in _RESERVED_EFFORTS
+        and _PROVIDER_EFFORT.fullmatch(value) is not None
+    )
 
 
 # ── Runtime capability cache ───────────────────────────────────────────
@@ -59,9 +76,21 @@ def model_reasoning_known_unsupported(model: str) -> bool:
     return bool(model) and model in _REASONING_UNSUPPORTED_MODELS
 
 
+# A model may take the parameter and refuse one level of it. Only that level
+# is remembered, so a run that asks for another one still gets it.
+_REJECTED_EFFORTS: set = set()
+
+
+def mark_reasoning_effort_rejected(model: str, effort: str) -> None:
+    """Record that ``model`` takes reasoning efforts, but not ``effort``."""
+    if model and effort:
+        _REJECTED_EFFORTS.add((model, effort))
+
+
 def clear_reasoning_support_cache() -> None:
     """Forget all cached reasoning-capability probes (mainly for tests)."""
     _REASONING_UNSUPPORTED_MODELS.clear()
+    _REJECTED_EFFORTS.clear()
 
 
 def _parse_support_override(value: Any) -> Optional[bool]:
@@ -89,6 +118,8 @@ class ThinkingPolicy:
             ``enabled``.
         openai_reasoning_effort: ``reasoning_effort`` value (``low`` default)
             forwarded to OpenAI/Azure reasoning models and OpenRouter slugs.
+            From settings it is one of ``low|medium|high|xhigh``; a per-run
+            choice may be any level the run's model offers (``max``, ...).
         max_thinking_tokens: Anthropic ``budget_tokens`` for thinking
             blocks. ``None`` → provider default.
         support_override: Capability override for the reasoning-effort
@@ -97,7 +128,7 @@ class ThinkingPolicy:
     """
 
     mode: ThinkingMode = "disabled"
-    openai_reasoning_effort: ReasoningEffort = "low"
+    openai_reasoning_effort: str = "low"
     max_thinking_tokens: Optional[int] = None
     # Capability override for the reasoning-effort parameter:
     #   None  → auto (emit optimistically; disable on a param-specific 400)
@@ -108,7 +139,7 @@ class ThinkingPolicy:
     # ── Constructors ────────────────────────────────────────────────────
 
     @classmethod
-    def from_config(cls, settings: Any) -> "ThinkingPolicy":
+    def from_config(cls, settings: Any, effort: Optional[str] = None) -> "ThinkingPolicy":
         """Build from the project's ``Settings`` instance.
 
         Looks for ``agent_reasoning_effort``
@@ -116,14 +147,24 @@ class ThinkingPolicy:
         ``agent_thinking_max_tokens``. Human-readable extra-high aliases are
         normalized to the OpenAI API's canonical ``xhigh`` value. Unknown
         values fall back to ``disabled``.
+
+        ``effort`` replaces ``agent_reasoning_effort`` for this policy (a
+        per-run choice); the other settings still apply. A per-run choice was
+        checked against the model's own list, so it may also be a provider
+        level the setting does not know (``minimal``, ``max``, ...), and
+        ``none`` then asks the model for no reasoning; in the setting,
+        ``none`` keeps its old meaning of "send nothing".
         """
-        raw = str(getattr(settings, "agent_reasoning_effort", "disabled") or "disabled").lower()
+        per_run = effort is not None
+        if effort is None:
+            effort = getattr(settings, "agent_reasoning_effort", "disabled")
+        raw = str(effort or "disabled").lower()
         max_thinking = getattr(settings, "agent_thinking_max_tokens", None)
         support_override = _parse_support_override(
             getattr(settings, "agent_reasoning_effort_supported", "auto")
         )
 
-        if raw in ("disabled", "off", "none", ""):
+        if raw in ("disabled", "off", "") or (raw == "none" and not per_run):
             return cls(mode="disabled")
         if raw == "adaptive":
             return cls(
@@ -133,10 +174,10 @@ class ThinkingPolicy:
             )
         if raw in ("extra high", "extra-high", "extra_high"):
             raw = "xhigh"
-        if raw in ("low", "medium", "high", "xhigh"):
+        if raw in ("low", "medium", "high", "xhigh") or (per_run and is_provider_effort(raw)):
             return cls(
                 mode="enabled",
-                openai_reasoning_effort=raw, # type: ignore[arg-type]
+                openai_reasoning_effort=raw,
                 max_thinking_tokens=max_thinking,
                 support_override=support_override,
             )
@@ -166,9 +207,14 @@ class ThinkingPolicy:
         if self.support_override is False:
             return False
         cache_key = capability_key or model
-        if self.support_override is not True and model_reasoning_known_unsupported(cache_key):
-            return False
-        return True
+        return self.support_override is True or not self._known_rejected(cache_key)
+
+    def _known_rejected(self, cache_key: str) -> bool:
+        """True once the provider refused the parameter or this level of it."""
+        return model_reasoning_known_unsupported(cache_key) or (
+            self.mode == "enabled"
+            and (cache_key, self.openai_reasoning_effort) in _REJECTED_EFFORTS
+        )
 
     # ── Provider param translations ─────────────────────────────────────
 
@@ -206,7 +252,7 @@ class ThinkingPolicy:
         if self.support_override is False:
             return {}
         cache_key = capability_key or model
-        if self.support_override is not True and model_reasoning_known_unsupported(cache_key):
+        if self.support_override is not True and self._known_rejected(cache_key):
             return {}
         # Preserve slash-based inference for external callers that do not know
         # their endpoint; the OpenAI client passes an explicit endpoint hint.

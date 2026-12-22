@@ -12,6 +12,7 @@ from copanion.core.exceptions import (
     VisionNotSupportedError,
 )
 from copanion.llm.base import CachePolicy
+from copanion.llm.model_selection import current_reasoning_effort_override
 from copanion.llm.thinking import ThinkingPolicy
 from copanion.utils.config import get_settings
 
@@ -25,10 +26,14 @@ class ToolCallBatch(list):
         *,
         reasoning_details=None,
         reasoning_content: str = "",
+        model: str = "",
     ):
         super().__init__(calls)
         self.reasoning_details = reasoning_details
         self.reasoning_content = reasoning_content
+        # The model that produced the reasoning payload; it is only replayed
+        # to that same model.
+        self.model = model
 
 
 class AgentBackboneModelRuntime:
@@ -58,7 +63,11 @@ class AgentBackboneModelRuntime:
             settings = get_settings()
         except Exception:
             return None
-        policy = ThinkingPolicy.from_config(settings)
+        # A per-run effort (web UI selection) wins over the configured default.
+        policy = ThinkingPolicy.from_config(
+            settings,
+            effort=current_reasoning_effort_override(),
+        )
         return policy if policy.mode != "disabled" else None
 
     async def call_with_tools(
@@ -265,6 +274,7 @@ class AgentBackboneModelRuntime:
                 tool_calls,
                 reasoning_details=response.get("reasoning_details"),
                 reasoning_content=str(response.get("reasoning_replay") or ""),
+                model=str(response.get("_model") or ""),
             )
         return response.get("content", ""), tool_calls
 

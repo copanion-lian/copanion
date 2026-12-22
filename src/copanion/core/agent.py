@@ -92,6 +92,7 @@ from copanion.core.exceptions import (
     ToolNotFoundError,
 )
 from copanion.llm.base import CachePolicy
+from copanion.llm.model_selection import ModelSelection, bind_model_selection
 from copanion.llm.thinking import ThinkingPolicy
 from copanion.tools.base import BaseTool
 from copanion.utils.config import get_settings
@@ -760,7 +761,7 @@ class Agent(
         # so later image turns in this session degrade images to text up front
         # instead of each wasting a rejected native round-trip (see
         # ``_should_degrade_images_proactively``).
-        self._model_vision_unsupported: bool = False
+        self._model_vision_unsupported = False
         # Memory context retrieved at task start (ChromaDB lookup).
         # Lives outside the cacheable system prompt so that two consecutive
         # tasks within a session don't invalidate the cached prefix when
@@ -2644,7 +2645,9 @@ Use the FULL PATH shown above when calling read_file."""
             if response.get("_usage_accounted"):
                 return
             from copanion.core.budget import cost_of_usage
-            model = str(getattr(self.llm_client, "model", "") or "")
+            model = str(
+                response.get("_model") or getattr(self.llm_client, "model", "") or ""
+            )
             usage = response.get("usage") or {}
             cost = cost_of_usage(usage, model=model)
             meter = getattr(getattr(self, "_exec_ctx", None), "budget", None)
@@ -3957,6 +3960,7 @@ Use the FULL PATH shown above when calling read_file."""
             history = prefix + [(idx, msg) for idx, msg in history if idx not in prefix_indices]
 
         messages = []
+        current_model = getattr(getattr(self, "llm_client", None), "model", None)
         for idx, msg in history:
             meta = getattr(msg, "metadata", {}) or {}
             if (meta.get("source") == "dynamic_context_frame"
@@ -3993,11 +3997,20 @@ Use the FULL PATH shown above when calling read_file."""
                     }
                     for i, tc in enumerate(tool_calls_data)
                 ]
-                if "reasoning_details" in msg.metadata:
+                # Provider reasoning payloads (encrypted items, signatures)
+                # are only valid for the model that produced them, so a turn
+                # recorded under another model is replayed without them.
+                produced_by = msg.metadata.get("reasoning_model")
+                replay_reasoning = (
+                    not produced_by
+                    or not isinstance(current_model, str)
+                    or produced_by == current_model
+                )
+                if replay_reasoning and "reasoning_details" in msg.metadata:
                     message_dict["reasoning_details"] = msg.metadata[
                         "reasoning_details"
                     ]
-                if "reasoning" in msg.metadata:
+                if replay_reasoning and "reasoning" in msg.metadata:
                     message_dict["reasoning"] = msg.metadata["reasoning"]
             if msg.role == MessageRole.TOOL and "tool_call_id" in msg.metadata:
                 message_dict["tool_call_id"] = msg.metadata["tool_call_id"]
@@ -4763,6 +4776,29 @@ Use the FULL PATH shown above when calling read_file."""
             mode = "auto"
         return mode if mode in {"auto", "native", "text"} else "auto"
 
+    @property
+    def _model_vision_unsupported(self) -> bool:
+        """Whether the model in use is known to reject native image input.
+
+        Tracked per model: a text-only verdict for one model must not make a
+        vision-capable model selected for another run lose its images.
+        """
+        return self._vision_model_key() in self.__dict__.get(
+            "_vision_unsupported_models", ()
+        )
+
+    @_model_vision_unsupported.setter
+    def _model_vision_unsupported(self, value: bool) -> None:
+        models = self.__dict__.setdefault("_vision_unsupported_models", set())
+        if value:
+            models.add(self._vision_model_key())
+        else:
+            models.discard(self._vision_model_key())
+
+    def _vision_model_key(self) -> str:
+        model = getattr(getattr(self, "llm_client", None), "model", None)
+        return model if isinstance(model, str) else ""
+
     def _should_degrade_images_proactively(self) -> bool:
         """Whether to fold images to text BEFORE the model call.
 
@@ -5269,6 +5305,8 @@ Use the FULL PATH shown above when calling read_file."""
         session_id: Optional[str] = None,
         publish_current_session: bool = False,
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> str:
         """Run agent on a task and return the final response text.
 
@@ -5285,6 +5323,11 @@ Use the FULL PATH shown above when calling read_file."""
                 enables multi-session support (one Context per channel chat).
             images: Optional image attachments (paths / URLs / ``ImageInput``)
                 merged with any images carried by ``task``.
+            model: Model for this run only (main loop, sub-agents and every
+                other model call the run makes). ``None`` keeps the default.
+            reasoning_effort: Reasoning effort for this run only
+                (``disabled|low|medium|high|xhigh|adaptive``). ``None`` keeps
+                the configured ``agent_reasoning_effort``.
 
         Returns:
             Final result text.
@@ -5303,6 +5346,8 @@ Use the FULL PATH shown above when calling read_file."""
             session_id=session_id,
             publish_current_session=publish_current_session,
             on_tool_event=on_tool_event,
+            model=model,
+            reasoning_effort=reasoning_effort,
         ):
             event_type = event.get("type")
             if event_type == "final_result":
@@ -5327,6 +5372,8 @@ Use the FULL PATH shown above when calling read_file."""
         session_id: Optional[str] = None,
         publish_current_session: bool = False,
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Run agent on a task with streaming output.
 
@@ -5334,6 +5381,9 @@ Use the FULL PATH shown above when calling read_file."""
             task: User task description (string or structured multimodal input).
             context: Optional external Context for multi-session support.
             images: Optional image attachments merged with ``task``.
+            model: Model for this run only; ``None`` keeps the default.
+            reasoning_effort: Reasoning effort for this run only; ``None``
+                keeps the configured default.
 
         Yields:
             Events during execution:
@@ -5358,6 +5408,8 @@ Use the FULL PATH shown above when calling read_file."""
             session_id=session_id,
             publish_current_session=publish_current_session,
             on_tool_event=on_tool_event,
+            model=model,
+            reasoning_effort=reasoning_effort,
         ):
             yield event
 
@@ -5370,7 +5422,13 @@ Use the FULL PATH shown above when calling read_file."""
         session_id: Optional[str] = None,
         publish_current_session: bool = False,
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
+        selection = ModelSelection(
+            model=model or None,
+            reasoning_effort=reasoning_effort or None,
+        )
         async with self._run_scope() as started:
             if started is False:
                 yield self._stopped_before_start_event()
@@ -5386,7 +5444,16 @@ Use the FULL PATH shown above when calling read_file."""
             if on_tool_event is not None:
                 self._exec_ctx.on_tool_event = on_tool_event
             try:
-                async for event in self.run_events(task, context, images=images):
+                events = self.run_events(task, context, images=images).__aiter__()
+                while True:
+                    # The selection is task-local state: bound while the run
+                    # executes and released while the caller holds an event,
+                    # so it never outlives the run or leaks to the consumer.
+                    with bind_model_selection(selection):
+                        try:
+                            event = await events.__anext__()
+                        except StopAsyncIteration:
+                            break
                     yield event
             finally:
                 if on_tool_event is not None:

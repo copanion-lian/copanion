@@ -371,6 +371,14 @@ a { color: inherit; }
     color: var(--text-2); font-size: 12px;
 }
 .message-time { font-variant-numeric: tabular-nums; }
+/* The model that wrote a reply stays on the line of the time: a long id is
+   cut short, the effort beside it is not. The time is never broken in two (a
+   12-hour clock writes it with a space, "9:54 AM") and gives way only once
+   the model has no room left at all. */
+.message-time { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.message-model { display: inline-flex; flex: 0 1000 auto; gap: 6px; min-width: 0; margin-left: 10px; overflow: hidden; white-space: nowrap; }
+.message-model-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.message-model-effort { flex: none; color: var(--text-2); }
 .message.streaming .message-meta { display: none; }
 
 /* Work done before the user cut in: only its folded log remains. */
@@ -685,6 +693,88 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .input-hint { max-width: var(--thread-width); min-height: 17px; margin: 7px auto 0; text-align: center; font-size: 11.5px; line-height: 17px; color: var(--text-2); }
 .input-hint kbd { font-family: inherit; font-size: inherit; }
 .chat-main:has(.welcome-message) .input-hint { display: none; }
+
+/* Model and reasoning effort */
+.picker { display: flex; min-width: 0; }
+.picker[hidden], .picker-menu[hidden] { display: none; }
+.picker-btn {
+    display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 230px; height: 32px;
+    padding: 0 7px 0 10px; border-radius: 10px;
+    color: var(--text-1); font-size: 13px; white-space: nowrap;
+    transition: background var(--t-fast), color var(--t-fast);
+}
+.picker-btn:hover, .picker-btn[aria-expanded="true"] { background: var(--surface-hover); color: var(--text-0); }
+.picker-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.picker-caret { width: 13px; height: 13px; flex: none; opacity: .55; transition: transform var(--t-fast); }
+.picker-btn[aria-expanded="true"] .picker-caret { transform: rotate(180deg); }
+/* The pickers share the composer's bottom row with the attach button, the
+   attached-files chip and the send button. fit() in model_picker.js decides
+   what gives way when the row is too short for all of it: first the files
+   chip folds to its icon and a count (.is-tight; it still reads out its full
+   text), then the model name is cut short, and when too little of the name
+   would be left the pickers and the send button take a line of their own
+   (--row-least is the room they need to stay). The effort name is whole
+   wherever there is room for it: it takes the free room first, and the
+   model name gets what remains. */
+.composer-bar { flex-wrap: wrap; }
+.composer-bar > .composer-left { flex: none; }
+.composer-bar > #composerControls { flex: 1 1 0; min-width: min(100%, var(--row-least, 140px)); justify-content: flex-end; }
+.picker[data-picker="model"] { flex: 1 1 min(64px, 30%); max-width: max-content; }
+.picker[data-picker="effort"] { flex: 100000 1 54px; max-width: max-content; }
+.composer-bar.is-tight .summary-btn[data-count] > .summary-count { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.composer-bar.is-tight .summary-btn[data-count] > :is(.summary-sep, .summary-size, .caret-icon) { display: none; }
+.composer-bar.is-tight .summary-btn[data-count]::after { content: attr(data-count); content: attr(data-count) / ""; order: 1; color: var(--text-0); font-variant-numeric: tabular-nums; }
+.composer-bar.is-tight .summary-btn[data-count] > .details-error-badge { order: 2; }
+.composer-bar.is-tight .summary-progress-inline { display: none; }
+/* The menu is drawn over the whole page (a popover, in the top layer) and
+   place() in model_picker.js puts it beside its button in window
+   coordinates, with --picker-room as the width it may take. Nothing around
+   the composer can cut it off, and it gives none of those boxes anything to
+   scroll. The first line undoes what browsers give a popover by default.
+   No transitions on the menu and its list: place() measures them right after
+   sizing them, and under the reduced-motion rule at the end of this file,
+   which gives every property a transition, it would read the old sizes. */
+.picker-menu {
+    position: fixed; inset: auto; height: auto; overflow: visible; color: var(--text-0);
+    z-index: 60; transition: none;
+    width: max-content; min-width: min(232px, var(--picker-room, 232px)); max-width: min(380px, var(--picker-room, calc(100vw - 24px)));
+    padding: 6px; background: var(--surface); border: 1px solid var(--border-hover); border-radius: var(--r-lg);
+    box-shadow: var(--shadow-lg);
+    animation: popIn .14s ease;
+}
+.picker-filter {
+    width: 100%; height: 34px; margin-bottom: 6px; padding: 0 10px;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--bg-0);
+    font-size: 13.5px; outline: 0;
+}
+.picker-filter::placeholder { color: var(--text-2); }
+.picker-filter:focus { border-color: var(--border-focus); }
+.picker-list { max-height: min(336px, 46vh); overflow-y: auto; overscroll-behavior: contain; transition: none; }
+.picker-option {
+    display: flex; align-items: center; gap: 14px; width: 100%; min-height: 36px;
+    padding: 7px 10px; border-radius: 10px; font-size: 13.5px; text-align: left;
+}
+.picker-option:hover, .picker-option:focus-visible { background: var(--surface-hover); outline: 0; }
+/* Rows without the check keep its space, so the notes line up. */
+.picker-option[aria-selected="false"] { padding-right: 39px; }
+.picker-option-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.picker-option-label { display: flex; align-items: baseline; gap: 8px; overflow-wrap: anywhere; }
+.picker-option-tag, .picker-option-hint, .picker-option-note { color: var(--text-2); font-size: 12px; }
+.picker-option-tag, .picker-option-note { flex: none; }
+.picker-option-note { font-variant-numeric: tabular-nums; }
+.picker-check { width: 15px; height: 15px; flex: none; color: var(--primary); }
+.picker-empty { padding: 14px 10px; color: var(--text-2); font-size: 13px; }
+.picker-foot {
+    display: flex; align-items: flex-start; gap: 12px; margin-top: 6px; padding: 9px 10px 5px;
+    border-top: 1px solid var(--border); color: var(--text-2); font-size: 12px; line-height: 1.45;
+}
+.picker-foot span { flex: 1; min-width: 0; }
+.picker-retry { flex: none; color: var(--text-0); font-size: 12px; font-weight: 500; text-decoration: underline; text-underline-offset: 2px; }
+.picker-retry:disabled { color: var(--text-2); text-decoration: none; cursor: default; }
+@media (max-width: 560px) { .picker-btn { max-width: 128px; padding-left: 8px; } }
+/* On the narrowest phones the buttons sit a little closer, so that the names
+   stay whole on one line with the other controls more often. */
+@media (max-width: 400px) { .picker-btn { gap: 3px; padding: 0 5px 0 7px; } }
 
 .suggestions { display: none; }
 .chat-main:has(.welcome-message) .suggestions {

@@ -34,6 +34,7 @@ from copanion.core.side_channel import OrderedSideChannel
 from copanion.tools.iai_widget import validate_widget_return, widget_input_fn_var
 from copanion.research.live_viewer import public_base as research_viewer_base
 from copanion.contracts.events import workflow_shape_signature
+from copanion.llm.model_catalog import ModelCatalog, ModelSelectionError
 from copanion.utils.config import get_settings
 from copanion.utils.atomic import atomic_write_text
 from copanion.utils.downloads import download_url_for_path
@@ -454,6 +455,9 @@ class _TaskSession:
         self._pending_question: tuple[dict, asyncio.Future] | None = None
         self._question_lock = asyncio.Lock()
         self.workspace_path: str | None = None
+        # What this session's task runs on, known once the task starts.
+        self.run_model: Optional[str] = None
+        self.run_reasoning_effort: Optional[str] = None
 
     def is_active(self) -> bool:
         return self.task is not None and not self.task.done()
@@ -678,6 +682,14 @@ class _TaskSession:
         event["stream_id"] = self.stream_id
         event["seq"] = self._next_seq
         self._next_seq += 1
+        # The event that ends the run says what the run used. A client that
+        # was not there for the start of it (reloaded since, or showing
+        # another conversation at the time) can then still name the model
+        # under the answer.
+        if (self.run_model and "model" not in event
+                and event.get("type") in ("final_result", "aborted")):
+            event["model"] = self.run_model
+            event["reasoning_effort"] = self.run_reasoning_effort
         if mark_progress:
             self.last_progress_at = time.monotonic()
         self.append_event(event)
@@ -1789,6 +1801,29 @@ def create_app(
             "terminal_event_delivered": session.terminal_event_delivered(),
         }
 
+    def _model_catalog() -> Optional[ModelCatalog]:
+        """Model list for the picker, bound to the agent's LLM client."""
+        components = shared_state.get('components')
+        agent = components.agent if components else None
+        if not agent:
+            return None
+        llm_client = getattr(components, 'llm_client', None)
+        if llm_client is None:
+            llm_client = getattr(agent, 'llm_client', None)
+        catalog = shared_state.get('model_catalog')
+        if catalog is None or catalog.llm_client is not llm_client:
+            catalog = ModelCatalog(llm_client)
+            shared_state['model_catalog'] = catalog
+        return catalog
+
+    @app.get("/api/models")
+    async def list_models(refresh: bool = False):
+        """Models and reasoning efforts a run can select (WebUI picker)."""
+        catalog = _model_catalog()
+        if catalog is None:
+            raise HTTPException(status_code=500, detail="Agent not initialized")
+        return await catalog.get(refresh=refresh)
+
     @app.get("/background-tasks")
     async def background_tasks(session_id: str = ""):
         """Commands and subagents running beside a conversation."""
@@ -1866,6 +1901,13 @@ def create_app(
         if not agent:
             raise HTTPException(status_code=500, detail="Agent not initialized")
 
+        try:
+            run_choice = await _model_catalog().resolve(
+                request.model, request.reasoning_effort
+            )
+        except ModelSelectionError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
         viewer_token = research_viewer_base.set(str(http_request.base_url))
         try:
             logger.info(f"Running task: {request.task}")
@@ -1881,6 +1923,11 @@ def create_app(
             run_kwargs = {"images": request.images}
             if request.session_id:
                 run_kwargs["session_id"] = request.session_id
+            # Per-run model / reasoning effort; absent keeps the defaults.
+            if run_choice.model:
+                run_kwargs["model"] = run_choice.model
+            if run_choice.reasoning_effort:
+                run_kwargs["reasoning_effort"] = run_choice.reasoning_effort
             result = await agent.run(request.task, **run_kwargs)
 
             return RunTaskResponse(
@@ -2581,7 +2628,12 @@ def create_app(
             except Exception as e:
                 logger.warning(f"Failed to flush pending deliveries: {e}")
 
-        async def run_agent_task(session: _TaskSession, task_content: str, images=None):
+        async def run_agent_task(
+            session: _TaskSession,
+            task_content: str,
+            images=None,
+            run_choice=None,
+        ):
             """Run the agent task and broadcast each event through the session.
 
             The agent task is intentionally decoupled from the lifetime of any
@@ -2591,6 +2643,8 @@ def create_app(
 
             ``images`` carries optional native image attachments for the user
             turn (paths / URLs / objects), forwarded to the model backbone.
+            ``run_choice`` carries the model / reasoning effort selected for
+            this run only.
             """
             side_channel = None
             terminal_cleanup = None
@@ -2655,12 +2709,19 @@ def create_app(
                 file_changes = AgentFileChangeTracker()
                 announced_workspace: str | None = None
 
+                selection_kwargs = {}
+                if run_choice is not None and run_choice.model:
+                    selection_kwargs["model"] = run_choice.model
+                if run_choice is not None and run_choice.reasoning_effort:
+                    selection_kwargs["reasoning_effort"] = run_choice.reasoning_effort
+
                 async for event in agent.run_stream(
                     task_content,
                     images=images,
                     session_id=session.session_id,
                     publish_current_session=True,
                     on_tool_event=side_channel.emit,
+                    **selection_kwargs,
                 ):
                     logger.debug(f"Sending WebSocket event: {event.get('type')}")
                     # A run stopped while it was queued behind another
@@ -3296,6 +3357,19 @@ def create_app(
                     })
                     continue
 
+                # Per-run model / reasoning effort. Checked before the session
+                # is touched, so a rejected request never aborts a running task.
+                try:
+                    run_choice = await _model_catalog().resolve(
+                        data.get("model"), data.get("reasoning_effort")
+                    )
+                except ModelSelectionError as e:
+                    await sender.send_json({
+                        "type": "error",
+                        "message": str(e),
+                    })
+                    continue
+
                 # Get session ID from request (for file uploads / resume)
                 session_id = data.get("session_id", "default")
                 _set_active_webui_session(shared_state, session_id, sender)
@@ -3351,10 +3425,16 @@ def create_app(
                     # Without this, only assistant-side events are buffered
                     # and a refresh after a long task that completed offline
                     # leaves nothing in the chat history list.
+                    # What this run really uses (the request's choice, else the
+                    # server defaults).
+                    sess.run_model = run_choice.effective_model
+                    sess.run_reasoning_effort = run_choice.effective_reasoning_effort
                     await sess.broadcast({
                         "type": "task_started",
                         "task": task,
                         "started_at": time.time(),
+                        "model": sess.run_model,
+                        "reasoning_effort": sess.run_reasoning_effort,
                     })
 
                     # Send status (also seeds the buffer so a reconnecting client
@@ -3372,7 +3452,7 @@ def create_app(
                     widget_token = widget_input_fn_var.set(sess.request_widget)
                     try:
                         sess.task = asyncio.create_task(
-                            run_agent_task(sess, task, task_images)
+                            run_agent_task(sess, task, task_images, run_choice)
                         )
                     finally:
                         widget_input_fn_var.reset(widget_token)

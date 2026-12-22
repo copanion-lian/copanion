@@ -35,6 +35,7 @@ const state = {
     stepsPanelVisible: false,
     // When the current task started (ms), for the "Working for 12s" label.
     turnStartedAt: null,
+    turnModel: null,              // {model, effort} the running task reported
     // Last text shown on the live status line; reused when the live turn is
     // re-created below a message that arrived mid-task.
     lastStatus: '',
@@ -842,6 +843,7 @@ function renderStoredMessage(msg) {
             messageBody(messageEl).textContent = msg.content || '';
         }
         if (msg.askHuman) markMessage(messageEl, 'ask');
+        if (msg.model) applyModelLabel(messageEl, {model: msg.model, effort: msg.effort});
         if (Array.isArray(msg.timeline) && msg.timeline.length && window.Transcript) {
             window.Transcript.renderStatic(messageEl, msg);
         }
@@ -2243,6 +2245,7 @@ function connectWebSocket() {
         startWsHeartbeat();
         checkServerStatus();
         hideDisconnectedBanner();
+        if (window.ModelPicker) window.ModelPicker.refresh();
         // Re-attach to any in-flight task for this browser session. The
         // server replies with `{type:"subscribed", active, replay_count}`
         // and (if active) replays buffered events with `replayed:true`.
@@ -2698,6 +2701,9 @@ function handleWebSocketMessage(data) {
             // trip — the common case).
             // The elapsed-time label counts from the browser's own send time
             // when it has one; a replayed start can only use the server's.
+            if (data.model) {
+                state.turnModel = {model: String(data.model), effort: String(data.reasoning_effort || '')};
+            }
             if (data.started_at && (data.replayed || !state.turnStartedAt)) {
                 const startedMs = Number(data.started_at) * 1000;
                 if (Number.isFinite(startedMs)) state.turnStartedAt = Math.min(startedMs, Date.now());
@@ -2850,7 +2856,7 @@ function handleWebSocketMessage(data) {
 
         case 'final_result':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.content, data.steps, data.tool_calls);
+            finishAssistantMessage(data.content, data.steps, data.tool_calls, {used: turnModelFrom(data)});
             updateStepsStatus('idle', 'Completed');
             state.currentTurnStep = null;
             state.currentPlan = null;
@@ -2863,7 +2869,7 @@ function handleWebSocketMessage(data) {
             
         case 'aborted':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped'});
+            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped', used: turnModelFrom(data)});
             updateStepsStatus('idle', 'Stopped');
             state.currentTurnStep = null;
             state.currentPlan = null;
@@ -2949,6 +2955,9 @@ function handleWebSocketMessage(data) {
         case 'error':
             console.log('Received error event:', data.message);
             showError(data.message);
+            if (window.ModelPicker && /^(Unknown model|Invalid (model|reasoning_effort))/.test(String(data.message || ''))) {
+                window.ModelPicker.refresh({force: true});
+            }
             updateStepsStatus('idle', 'Error');
             state.currentTurnStep = null;
             state.currentPlan = null;
@@ -3498,6 +3507,36 @@ function createMessageElement(role, content, isStreaming = false, timestamp = nu
     return messageDiv;
 }
 
+// Model and reasoning effort picked in the composer. Empty when the user
+// has not picked any: the server then uses its defaults.
+function modelSelection() {
+    return window.ModelPicker ? window.ModelPicker.payload() : {};
+}
+
+// Name the model that wrote a reply, next to its time.
+function applyModelLabel(messageEl, used) {
+    const meta = messageEl?.querySelector(':scope > .message-meta');
+    const info = used && window.ModelPicker ? window.ModelPicker.describe(used.model, used.effort) : null;
+    if (!meta || !info) return;
+    let label = meta.querySelector('.message-model');
+    if (!label) {
+        label = document.createElement('span');
+        label.className = 'message-model';
+        meta.appendChild(label);
+    }
+    const name = document.createElement('span');
+    name.className = 'message-model-name';
+    name.textContent = info.model;
+    name.title = info.model;    // a long id is cut short on the page
+    label.replaceChildren(name);
+    if (info.effort) {
+        const effort = document.createElement('span');
+        effort.className = 'message-model-effort';
+        effort.textContent = info.effort;
+        label.appendChild(effort);
+    }
+}
+
 // Label a reply that is not an ordinary answer: an error, or a question the
 // agent is waiting on.
 function markMessage(messageEl, kind) {
@@ -3704,6 +3743,16 @@ function truncateOutput(output, maxLength) {
     return output.substring(0, maxLength) + '\n... (truncated)';
 }
 
+// What a turn ran on. The event that ends the turn says; the start of the
+// turn said so too, but a page reloaded during the turn, or showing another
+// conversation when it started, was not there for that.
+function turnModelFrom(data) {
+    if (data && data.model) {
+        return {model: String(data.model), effort: String(data.reasoning_effort || '')};
+    }
+    return state.turnModel;
+}
+
 // Finish the running turn: fold its work log and show the answer under it.
 function finishAssistantMessage(content, steps, toolCalls, options = {}) {
     // Calls carried over from a split that have no bubble yet end with the turn.
@@ -3741,14 +3790,18 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
         // Once the reply is delivered, show the delivery time in chat history.
         settleMessageElement(assistantMsg, content, deliveredAt);
     }
+    const used = options.used || state.turnModel;
+    applyModelLabel(assistantMsg, used);
     
     // Add message to state
     state.messages.push({
         role: 'assistant',
         content: content,
         timestamp: deliveredAt,
+        ...(used ? {model: used.model, effort: used.effort} : {}),
         ...(saved || {})
     });
+    state.turnModel = null;
     state.turnStartedAt = null;
     state.lastStatus = '';
     state.resumeLiveTurn = false;
@@ -4869,6 +4922,7 @@ function showError(errorMessage) {
         role: 'assistant', content: text, timestamp: deliveredAt, error: true,
         ...(saved || {})
     });
+    state.turnModel = null;
     state.turnStartedAt = null;
     state.resumeLiveTurn = false;
     saveCurrentConversation();
@@ -4998,7 +5052,8 @@ async function sendMessage() {
         console.log('Sending message with session ID:', state.sessionId);
         state.ws.send(JSON.stringify({ 
             task: content,
-            session_id: state.sessionId  // Include session ID for file access
+            session_id: state.sessionId,  // Include session ID for file access
+            ...modelSelection()
         }));
     } else {
         // WebSocket not open. The HTTP /run endpoint blocks without
@@ -5034,7 +5089,8 @@ async function sendMessage() {
             updateConversationStatus('Starting…');
             state.ws.send(JSON.stringify({
                 task: content,
-                session_id: state.sessionId
+                session_id: state.sessionId,
+                ...modelSelection()
             }));
         } else {
             // True fallback to non-streaming HTTP. Warn the user explicitly
@@ -5130,7 +5186,7 @@ async function sendMessageHTTP(content) {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ task: content })
+            body: JSON.stringify({ task: content, ...modelSelection() })
         });
         
         const data = await response.json();
