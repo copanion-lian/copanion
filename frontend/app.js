@@ -969,6 +969,80 @@ function getEditorLanguage(ext) {
     return fn ? [fn()] : [];
 }
 
+// CodeMirror is published as about thirty small packages, loaded from esm.sh.
+// esm.sh resolves every "^" dependency range to the newest release at the
+// time of the request, so pinning only the eight packages imported below let
+// the shared core (@codemirror/state, @codemirror/view) load a second time
+// in a newer version. An editor built from two copies of the core shows no
+// line numbers and no theme and never reports a change. So every package is
+// pinned: each address names the exact version of everything behind it.
+const CODEMIRROR_VERSIONS = {
+    '@codemirror/autocomplete': '6.20.4',
+    '@codemirror/commands': '6.11.2',
+    '@codemirror/lang-css': '6.3.1',
+    '@codemirror/lang-html': '6.4.12',
+    '@codemirror/lang-javascript': '6.2.5',
+    '@codemirror/lang-json': '6.0.2',
+    '@codemirror/lang-markdown': '6.5.3',
+    '@codemirror/lang-python': '6.2.1',
+    '@codemirror/language': '6.13.1',
+    '@codemirror/lint': '6.9.8',
+    '@codemirror/search': '6.7.3',
+    '@codemirror/state': '6.7.6',
+    '@codemirror/streamparser': '6.0.0',
+    '@codemirror/theme-one-dark': '6.1.3',
+    '@codemirror/view': '6.44.3',
+    '@lezer/common': '1.5.7',
+    '@lezer/css': '1.3.9',
+    '@lezer/highlight': '1.2.5',
+    '@lezer/html': '1.3.14',
+    '@lezer/javascript': '1.5.8',
+    '@lezer/json': '1.0.3',
+    '@lezer/lr': '1.4.14',
+    '@lezer/markdown': '1.8.3',
+    '@lezer/python': '1.1.22',
+    '@marijn/find-cluster-break': '1.0.4',
+    'codemirror': '6.0.2',
+    'crelt': '1.0.7',
+    'style-mod': '4.1.5',
+    'w3c-keyname': '2.2.8',
+};
+const CODEMIRROR_VIEW_NEEDS = [
+    '@codemirror/state', '@marijn/find-cluster-break', 'crelt', 'style-mod', 'w3c-keyname',
+];
+const CODEMIRROR_LANGUAGE_NEEDS = [
+    ...CODEMIRROR_VIEW_NEEDS, '@codemirror/view', '@codemirror/language', '@codemirror/streamparser',
+    '@lezer/common', '@lezer/highlight', '@lezer/lr',
+];
+// Everything each imported package depends on, directly or not. The list in
+// an address has to be exactly that package's own dependencies: with a longer
+// one esm.sh serves the shared packages under a second address, twice.
+const CODEMIRROR_NEEDS = {
+    '@codemirror/state': ['@marijn/find-cluster-break'],
+    '@codemirror/view': CODEMIRROR_VIEW_NEEDS,
+    '@codemirror/theme-one-dark': CODEMIRROR_LANGUAGE_NEEDS,
+    '@codemirror/lang-json': [...CODEMIRROR_LANGUAGE_NEEDS, '@lezer/json'],
+    '@codemirror/lang-python': [...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@lezer/python'],
+    '@codemirror/lang-javascript': [
+        ...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@codemirror/lint', '@lezer/javascript',
+    ],
+    '@codemirror/lang-markdown': [
+        ...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@codemirror/lint',
+        '@codemirror/lang-css', '@codemirror/lang-html', '@codemirror/lang-javascript',
+        '@lezer/css', '@lezer/html', '@lezer/javascript', '@lezer/markdown',
+    ],
+    'codemirror': [
+        ...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@codemirror/commands',
+        '@codemirror/lint', '@codemirror/search',
+    ],
+};
+
+function codeMirrorUrl(name) {
+    const needs = [...CODEMIRROR_NEEDS[name]].sort()
+        .map(dep => `${dep}@${CODEMIRROR_VERSIONS[dep]}`).join(',');
+    return `https://esm.sh/${name}@${CODEMIRROR_VERSIONS[name]}?deps=${needs}`;
+}
+
 // Lazy-load CodeMirror 6 from CDN (only on first edit)
 let _cmLoadPromise = null;
 function loadCodeMirror() {
@@ -982,14 +1056,14 @@ function loadCodeMirror() {
         try {
             const modules = await Promise.race([
                 Promise.all([
-                    import('https://esm.sh/@codemirror/view@6.36.5'),
-                    import('https://esm.sh/@codemirror/state@6.5.2'),
-                    import('https://esm.sh/codemirror@6.0.1'),
-                    import('https://esm.sh/@codemirror/theme-one-dark@6.1.2'),
-                    import('https://esm.sh/@codemirror/lang-markdown@6.3.2'),
-                    import('https://esm.sh/@codemirror/lang-python@6.1.7'),
-                    import('https://esm.sh/@codemirror/lang-json@6.0.1'),
-                    import('https://esm.sh/@codemirror/lang-javascript@6.2.3'),
+                    import(codeMirrorUrl('@codemirror/view')),
+                    import(codeMirrorUrl('@codemirror/state')),
+                    import(codeMirrorUrl('codemirror')),
+                    import(codeMirrorUrl('@codemirror/theme-one-dark')),
+                    import(codeMirrorUrl('@codemirror/lang-markdown')),
+                    import(codeMirrorUrl('@codemirror/lang-python')),
+                    import(codeMirrorUrl('@codemirror/lang-json')),
+                    import(codeMirrorUrl('@codemirror/lang-javascript')),
                 ]),
                 timeout,
             ]);
