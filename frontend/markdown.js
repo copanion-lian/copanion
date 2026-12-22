@@ -1,0 +1,146 @@
+// Markdown rendering for the transcript and the file viewer.
+//
+// Uses the vendored marked (parser), DOMPurify (sanitiser) and highlight.js
+// (code colouring). Raw HTML written by the model is shown as text, never
+// executed or rendered. If a vendored library failed to load, the text is
+// shown escaped with its line breaks kept, so the page still works.
+(function () {
+    'use strict';
+
+    function escapeText(text) {
+        return String(text == null ? '' : text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    // app.js owns the URL rules (agent file paths, /download links). It is
+    // loaded after this file, so look the helpers up at call time.
+    function fixImage(url) {
+        return typeof window.fixImageUrl === 'function' ? window.fixImageUrl(url) : url;
+    }
+    function fixLink(url) {
+        return typeof window.normalizeInternalUrl === 'function' ? window.normalizeInternalUrl(url) : url;
+    }
+
+    let configured = false;
+    function configure() {
+        if (configured) return true;
+        if (!window.marked || !window.DOMPurify) return false;
+        window.marked.use({
+            gfm: true,
+            breaks: true,
+            // Rewrite URLs before sanitising: the sanitiser drops schemes it
+            // does not know (for example "sandbox:/tmp/plot.png").
+            walkTokens(token) {
+                if (token.type === 'image' && token.href) token.href = fixImage(token.href);
+                else if (token.type === 'link' && token.href) token.href = fixLink(token.href);
+            },
+            renderer: {
+                html(token) {
+                    const raw = typeof token === 'string' ? token : (token.text || token.raw || '');
+                    return escapeText(raw);
+                },
+            },
+        });
+        configured = true;
+        return true;
+    }
+
+    const SANITIZE = {
+        USE_PROFILES: {html: true},
+        FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'option', 'iframe', 'object', 'embed', 'video', 'audio'],
+        FORBID_ATTR: ['style', 'id', 'name'],
+    };
+
+    function decorate(root, opts) {
+        root.querySelectorAll('a[href]').forEach(a => {
+            a.setAttribute('target', '_blank');
+            a.setAttribute('rel', 'noopener noreferrer');
+        });
+        root.querySelectorAll('img').forEach(img => {
+            img.classList.add(opts.imageClass || 'chat-image');
+            img.setAttribute('loading', 'lazy');
+            img.setAttribute('title', 'Click to enlarge');
+        });
+        root.querySelectorAll('table').forEach(table => {
+            if (table.parentElement && table.parentElement.classList.contains('table-wrap')) return;
+            const wrap = document.createElement('div');
+            wrap.className = 'table-wrap';
+            table.replaceWith(wrap);
+            wrap.appendChild(table);
+        });
+        root.querySelectorAll('pre > code').forEach(code => {
+            const match = /(?:^|\s)language-([\w+#.-]+)/.exec(code.className || '');
+            const lang = match ? match[1].toLowerCase() : '';
+            if (lang && window.hljs && window.hljs.getLanguage(lang)) {
+                try {
+                    code.innerHTML = window.hljs.highlight(code.textContent, {language: lang, ignoreIllegals: true}).value;
+                    code.classList.add('hljs');
+                } catch (_) { /* keep the plain text */ }
+            }
+            if (opts.copyButtons !== false) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'code-copy-btn';
+                button.textContent = 'Copy';
+                code.parentElement.appendChild(button);
+            }
+        });
+    }
+
+    // Returns an HTML string that is safe to assign to innerHTML.
+    function renderMarkdown(text, opts) {
+        opts = opts || {};
+        const source = String(text == null ? '' : text);
+        if (!source) return '';
+        if (!configure()) return escapeText(source).replace(/\n/g, '<br>');
+        let html;
+        try {
+            html = window.marked.parse(source);
+        } catch (error) {
+            console.warn('Markdown parse failed, showing plain text:', error);
+            return escapeText(source).replace(/\n/g, '<br>');
+        }
+        const holder = document.createElement('div');
+        holder.appendChild(window.DOMPurify.sanitize(html, {...SANITIZE, RETURN_DOM_FRAGMENT: true}));
+        decorate(holder, opts);
+        return holder.innerHTML;
+    }
+
+    // Colour a block of source code. Returns an HTML string.
+    function highlightCode(text, language) {
+        const source = String(text == null ? '' : text);
+        const lang = String(language || '').toLowerCase();
+        if (lang && window.hljs && window.hljs.getLanguage(lang)) {
+            try {
+                return window.hljs.highlight(source, {language: lang, ignoreIllegals: true}).value;
+            } catch (_) { /* fall through */ }
+        }
+        return escapeText(source);
+    }
+
+    document.addEventListener('click', event => {
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        const copy = target.closest('.code-copy-btn');
+        if (copy) {
+            const code = copy.parentElement && copy.parentElement.querySelector('code');
+            if (!code || !navigator.clipboard) return;
+            navigator.clipboard.writeText(code.textContent).then(() => {
+                copy.textContent = 'Copied';
+                setTimeout(() => { copy.textContent = 'Copy'; }, 1600);
+            }).catch(() => {});
+            return;
+        }
+        const image = target.closest('img.chat-image, img.step-image');
+        if (image && typeof window.openImageModal === 'function') {
+            window.openImageModal(image.currentSrc || image.src);
+        }
+    });
+
+    window.renderMarkdown = renderMarkdown;
+    window.highlightCode = highlightCode;
+})();

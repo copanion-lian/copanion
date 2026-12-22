@@ -17,6 +17,7 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import html
 import os
 import re
 import signal
@@ -452,103 +453,102 @@ def get_user_id(request: Request | WebSocket) -> str:
 
 # ─── Waiting Page HTML ────────────────────────────────────────────────
 def make_waiting_page(display_name: str, status: str = "starting", error_msg: str = "") -> str:
+    """The page a user sees while their worker starts.
+
+    It is drawn like the app's own start screen (same mark, type and colours,
+    light or dark as the app last was), so the app appears in place when the
+    worker is ready instead of replacing a differently styled page.
+    """
+    name = html.escape(display_name)
+    greeting = f"Hi, {name}" if name else ""
     error_block = ""
     if status == "error":
-        error_block = f"""
-            <p class="error-msg">Something went wrong during startup, retrying...<br><small>{error_msg[:200]}</small></p>
-        """
+        error_block = (
+            '<p class="problem">Startup ran into a problem. Trying again.</p>'
+            f'<p class="detail">{html.escape(str(error_msg or "")[:200])}</p>'
+        )
 
     return f"""<!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Copanion - Starting...</title>
+<title>Starting Copanion</title>
+<link rel="icon" type="image/png" href="/chat-static/assets/logo-black.png">
+<script>
+  // Same choice as the app: the saved theme, else the system's.
+  (function () {{
+    var saved = null;
+    try {{ saved = localStorage.getItem('theme'); }} catch (_) {{}}
+    var dark = saved === 'dark' || (saved !== 'light' && window.matchMedia
+        && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  }})();
+</script>
 <style>
+  @font-face {{
+    font-family: 'Instrument Sans'; font-style: normal; font-weight: 400 700; font-display: swap;
+    src: url('/chat-static/vendor/fonts/InstrumentSans-latin-wght-normal.woff2') format('woff2');
+  }}
+  @font-face {{
+    font-family: 'Newsreader'; font-style: normal; font-weight: 300 600; font-display: swap;
+    src: url('/chat-static/vendor/fonts/Newsreader-latin-wght-normal.woff2') format('woff2');
+  }}
+  :root {{ --bg: #ffffff; --text-0: #1a1c1a; --text-1: #565b56; --text-2: #6d736d; --accent: #1f7a4d; --error: #c2362b; }}
+  [data-theme="dark"] {{ --bg: #131513; --text-0: #eceee9; --text-1: #a8aea6; --text-2: #7e857d; --accent: #63cb90; --error: #ef8f85; }}
   * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  html, body {{ height: 100%; overflow: hidden; }}
   body {{
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    background: #1a1a2e;
-    color: #e0e0e0;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    min-height: 100vh;
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    padding: 0 24px 9vh;
+    background: var(--bg); color: var(--text-0);
+    font-family: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+    font-size: 14px; line-height: 1.5; text-align: center;
+    -webkit-font-smoothing: antialiased;
   }}
-  .container {{
-    text-align: center;
-    padding: 2rem;
-  }}
-  .brand-icon {{
-    width: 80px;
-    height: 80px;
-    margin: 0 auto 1.5rem;
-    padding: 16px;
-    border-radius: 16px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.06);
-  }}
-  .brand-icon img {{
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    display: block;
-  }}
+  .mark {{ width: 36px; height: 36px; margin-bottom: 18px; }}
+  .mark img {{ width: 100%; height: 100%; object-fit: contain; display: block; }}
+  .mark .on-dark, [data-theme="dark"] .mark .on-light {{ display: none; }}
+  [data-theme="dark"] .mark .on-dark {{ display: block; }}
+  .greeting {{ min-height: 21px; margin-bottom: 6px; color: var(--text-2); }}
   h1 {{
-    font-size: 1.8rem;
-    margin-bottom: 0.5rem;
-    color: #fff;
+    font-family: 'Newsreader', 'Iowan Old Style', 'Palatino Linotype', Georgia, 'Songti SC', serif;
+    font-size: clamp(30px, 3.4vw, 40px); font-weight: 400; line-height: 1.12; letter-spacing: -.015em;
+    text-wrap: balance;
   }}
-  .subtitle {{
-    color: #888;
-    margin-bottom: 2rem;
-    font-size: 1.1rem;
+  .progress {{ display: inline-flex; align-items: center; gap: 9px; margin-top: 22px; color: var(--text-1); }}
+  .petals {{ position: relative; width: 14px; height: 14px; flex: none; }}
+  .petals span {{
+    position: absolute; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--accent); animation: petal 1.6s ease-in-out infinite;
   }}
-  .spinner {{
-    display: inline-block;
-    width: 48px;
-    height: 48px;
-    border: 4px solid rgba(108, 99, 255, 0.2);
-    border-top-color: #6c63ff;
-    border-radius: 50%;
-    animation: spin 1s linear infinite;
-    margin-bottom: 1.5rem;
+  .petals span:nth-child(1) {{ top: 0; left: 0; border-bottom-right-radius: 1.5px; }}
+  .petals span:nth-child(2) {{ top: 0; right: 0; border-bottom-left-radius: 1.5px; animation-delay: .2s; }}
+  .petals span:nth-child(3) {{ bottom: 0; right: 0; border-top-left-radius: 1.5px; animation-delay: .4s; }}
+  .petals span:nth-child(4) {{ bottom: 0; left: 0; border-top-right-radius: 1.5px; animation-delay: .6s; }}
+  @keyframes petal {{ 0%, 100% {{ opacity: .28; transform: scale(.82); }} 35% {{ opacity: 1; transform: scale(1); }} 70% {{ opacity: .28; transform: scale(.82); }} }}
+  .problem {{ margin-top: 18px; color: var(--error); }}
+  .detail {{
+    max-width: 560px; margin-top: 6px; color: var(--text-2); font-size: 12.5px;
+    font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace; overflow-wrap: anywhere;
   }}
-  @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
-  .status-text {{
-    color: #aaa;
-    font-size: 0.95rem;
-  }}
-  .error-msg {{
-    color: #ff6b6b;
-    margin-top: 1rem;
-    font-size: 0.9rem;
-  }}
-  .dots::after {{
-    content: '';
-    animation: dots 1.5s steps(4, end) infinite;
-  }}
-  @keyframes dots {{
-    0%  {{ content: ''; }}
-    25% {{ content: '.'; }}
-    50% {{ content: '..'; }}
-    75% {{ content: '...'; }}
-  }}
+  @media (prefers-reduced-motion: reduce) {{ .petals span {{ animation: none; opacity: 1; transform: none; }} }}
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="brand-icon">
-    <img src="/chat-static/assets/logo-white.png" alt="">
+  <div class="mark" aria-hidden="true">
+    <img class="on-light" src="/chat-static/assets/logo-black.png" alt="">
+    <img class="on-dark" src="/chat-static/assets/logo-white.png" alt="">
   </div>
-  <h1>Hi, {display_name}!</h1>
-  <p class="subtitle">Setting up your dedicated environment</p>
-  <div class="spinner"></div>
-  <p class="status-text">Initializing Copanion<span class="dots"></span></p>
+  <p class="greeting">{greeting}</p>
+  <h1>Getting your workspace ready</h1>
+  <p class="progress" role="status">
+    <span class="petals" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+    Starting Copanion…
+  </p>
   {error_block}
-</div>
 <script>
-  // Poll /api/userinfo every 2 seconds, reload when ready
+  // Ask every 2 seconds whether the worker is up; show the app when it is.
   setInterval(async () => {{
     try {{
       const resp = await fetch('/api/userinfo');
@@ -595,10 +595,12 @@ def create_gateway_app() -> FastAPI:
     @app.middleware("http")
     async def disable_frontend_cache(request: Request, call_next):
         response = await call_next(request)
-        if (
-            request.url.path.startswith("/chat-static")
-            or request.url.path in {"/", "/chat"}
-        ):
+        path = request.url.path
+        if path.startswith("/chat-static/vendor/fonts/") and response.status_code in (200, 304):
+            # The bundled fonts do not change under their names; see the same
+            # rule in api/server.py.
+            response.headers["Cache-Control"] = "public, max-age=86400"
+        elif path.startswith("/chat-static") or path in {"/", "/chat"}:
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"
             response.headers["Expires"] = "0"

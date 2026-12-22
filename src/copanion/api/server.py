@@ -1463,14 +1463,17 @@ def create_app(
         allow_headers=["*"],
     )
 
-    # Disable browser caching for frontend static assets (JS/CSS/HTML)
+    # Disable browser caching for frontend static assets (JS/CSS/HTML).  The
+    # bundled fonts are the exception: they do not change under their names,
+    # and fetching them again on every load shows the text in the fallback
+    # face first.
     class NoCacheStaticMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
             response = await call_next(request)
-            if (
-                request.url.path.startswith("/chat-static")
-                or request.url.path in {"/", "/chat"}
-            ):
+            path = request.url.path
+            if path.startswith("/chat-static/vendor/fonts/") and response.status_code in (200, 304):
+                response.headers["Cache-Control"] = "public, max-age=86400"
+            elif path.startswith("/chat-static") or path in {"/", "/chat"}:
                 response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
                 response.headers["Pragma"] = "no-cache"
                 response.headers["Expires"] = "0"
