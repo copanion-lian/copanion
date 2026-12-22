@@ -1755,11 +1755,23 @@ def create_app(
 
     @app.post("/context/clear", response_model=ClearContextResponse)
     async def clear_context():
-        """Clear context."""
+        """Clear the context of the session the agent is bound to.
+
+        Refused while a task is running: the task is working in that context,
+        and emptying it mid-run makes the agent lose what it has done so far.
+        """
         components = shared_state.get('components')
         agent = components.agent if components else None
         if not agent:
             raise HTTPException(status_code=500, detail="Agent not initialized")
+        if any(
+            session.is_active()
+            for session in shared_state["task_sessions"].values()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A task is running; stop it before clearing the context",
+            )
 
         agent.clear_context()
 

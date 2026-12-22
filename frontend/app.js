@@ -334,7 +334,7 @@ function leaveDeletedConversation() {
     state.currentConversationId = null;
     state.isStreaming = false;
     setActionButtonSend();
-    clearConversation({clearContext: false});
+    clearConversation();
 }
 
 window.addEventListener('storage', event => {
@@ -4398,7 +4398,7 @@ function clearStepsPanel() {
 }
 
 // Clear conversation
-function clearConversation({clearContext = true} = {}) {
+function clearConversation() {
     // Save current conversation to history before clearing (if it has messages)
     if (state.messages.length > 0) {
         saveCurrentConversation();
@@ -4482,8 +4482,11 @@ function clearConversation({clearContext = true} = {}) {
     // Update history list to show no active conversation
     renderHistoryList();
     
-    // Clear context on server
-    if (clearContext) fetch('/context/clear', { method: 'POST' }).catch(() => {});
+    // Nothing is cleared on the server. The next message goes out under a new
+    // session id and the server keeps one context per session, so a new chat
+    // starts empty by itself. Posting to /context/clear here emptied the
+    // context of the conversation being left: coming back to it, the agent had
+    // forgotten it, and a task still running in it lost what it had done.
 }
 
 // Scroll to bottom of messages
