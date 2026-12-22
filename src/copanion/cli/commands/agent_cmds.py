@@ -17,17 +17,27 @@ class ModelCommand(SlashCommand):
     async def execute(self, args: str, ctx: dict[str, Any]) -> SlashResult:
         from copanion.utils.config import get_settings
 
+        # The live client is the source of truth: settings only seed it at
+        # startup, so changing OPENAI_MODEL alone does not switch anything.
+        llm_client = getattr(ctx.get("agent"), "llm_client", None)
+
         if not args.strip():
-            s = get_settings()
-            return SlashResult(text=f"Current model: {s.openai_model}")
+            current = getattr(llm_client, "model", None)
+            if not isinstance(current, str) or not current:
+                current = get_settings().openai_model
+            return SlashResult(text=f"Current model: {current}")
 
         # Switch model at runtime
         import os
         new_model = args.strip()
+        use_model = getattr(llm_client, "use_model", None)
+        if not callable(use_model) or not use_model(new_model):
+            return SlashResult(
+                text="Cannot switch model: the active LLM client does not support it.",
+                is_error=True,
+            )
+        # Keep settings-derived readers (and clients built later) in step.
         os.environ["OPENAI_MODEL"] = new_model
-        # Invalidate cached settings
-        from copanion.utils.config import get_settings as _gs
-        _gs.cache_clear() if hasattr(_gs, "cache_clear") else None
         return SlashResult(text=f"✓ Model switched to {new_model} (takes effect on next turn).")
 
 

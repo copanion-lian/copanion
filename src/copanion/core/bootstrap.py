@@ -367,7 +367,12 @@ def initialize_tools(
     if include_search_tools:
         try:
             from copanion.tools.search import WebSearchTool
-            hosted_search = getattr(llm_client, "hosted_web_search", None)
+            hosted_search = None
+            if callable(getattr(llm_client, "hosted_web_search", None)):
+                async def hosted_search(query: str, max_results: int = 5) -> str:
+                    # Looked up per call, not bound here: the shared client
+                    # resolves the model of the run that is searching.
+                    return await llm_client.hosted_web_search(query, max_results)
             tools.append(
                 WebSearchTool(
                     serper_api_key=settings.serper_api_key,
