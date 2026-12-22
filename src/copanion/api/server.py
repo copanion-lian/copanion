@@ -24,6 +24,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from loguru import logger
 
+from copanion import __version__
 from copanion.core.bootstrap import (
     bootstrap_agent,
     create_browser_context,
@@ -1588,7 +1589,7 @@ def create_app(
     app = FastAPI(
         title="Copanion API",
         description="API for generalist AI agent",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
 
@@ -1670,7 +1671,7 @@ def create_app(
             # Fallback to JSON response if no UI file
             return {
                 "message": "Copanion API",
-                "version": "0.1.0",
+                "version": __version__,
                 "description": "API for generalist AI agent",
                 "endpoints": {
                     "health": "/health - Health check endpoint",
@@ -1726,7 +1727,7 @@ def create_app(
         )
         return HealthCheckResponse(
             status="degraded" if stalled_tasks else "healthy",
-            version="0.1.0",
+            version=__version__,
             tools_count=len(agent.tools) if agent else 0,
             llm_configured=components.llm_client is not None if components else False,
             active_tasks=len(active_sessions),

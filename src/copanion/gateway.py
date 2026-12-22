@@ -36,6 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from loguru import logger
 
+from copanion import __version__
 from copanion.api.workspace_preview import RefuseSandboxedPages
 
 
@@ -647,7 +648,7 @@ def create_gateway_app() -> FastAPI:
             await asyncio.gather(reaper_task, health_task, return_exceptions=True)
             manager.shutdown_all()
 
-    app = FastAPI(title="Copanion Gateway", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Copanion Gateway", version=__version__, lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -721,7 +722,7 @@ def create_gateway_app() -> FastAPI:
 
         return JSONResponse({
             "status": "healthy",
-            "version": "0.1.0",
+            "version": __version__,
             "mode": "gateway",
             "active_workers": len(manager.workers),
             "tools_count": tools_count,
