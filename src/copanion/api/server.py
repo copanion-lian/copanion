@@ -411,6 +411,10 @@ class _TaskSession:
         self._progress_action_tasks: dict[str, asyncio.Task] = {}
         self._progress_persist_lock = asyncio.Lock()
         self._pending_widgets: dict[str, tuple[dict, asyncio.Future]] = {}
+        # The ask_human question the task is waiting on, and the lock that
+        # makes a second question wait for the first to be answered.
+        self._pending_question: tuple[dict, asyncio.Future] | None = None
+        self._question_lock = asyncio.Lock()
         self.workspace_path: str | None = None
 
     def is_active(self) -> bool:
@@ -430,7 +434,15 @@ class _TaskSession:
         """Return a cursor valid for this incarnation of the event stream."""
         if client_stream_id != self.stream_id:
             return 0, True
-        return max(0, int(last_seen_seq)), False
+        cursor = max(0, int(last_seen_seq))
+        # The client has seen later numbers of this stream than this object
+        # has given out: the session was restored after a restart from a
+        # snapshot taken before its last events (a scheduled result, a
+        # report action). Carry on after what the client has seen. A number
+        # used twice would look to that client like an event it already has.
+        if cursor >= self._next_seq:
+            self._next_seq = cursor + 1
+        return cursor, False
 
     def append_event(self, event: dict) -> None:
         event_type = event.get("type")
@@ -670,6 +682,8 @@ class _TaskSession:
         for _, future in self._pending_widgets.values():
             if not future.done():
                 future.cancel()
+        if self._pending_question is not None and not self._pending_question[1].done():
+            self._pending_question[1].cancel()
 
     async def request_widget(self, request: dict) -> dict:
         widget_id = request["widget_id"]
@@ -710,6 +724,55 @@ class _TaskSession:
         self.last_progress_at = time.monotonic()
         future.set_result(copy.deepcopy(response))
         return None
+
+    async def ask_human(self, question: str) -> str:
+        """Put a question from the running task to the user and wait for the answer.
+
+        The question belongs to the session, not to the socket that started
+        the task: it is buffered like every other event and repeated to a
+        client that subscribes while it is still open. The user can therefore
+        answer after a page reload, after looking at another conversation, or
+        from another tab, and every client watching is told once it has been
+        answered.
+        """
+        async with self._question_lock:
+            request = {"question_id": uuid.uuid4().hex, "question": question}
+            future = asyncio.get_running_loop().create_future()
+            self._pending_question = (request, future)
+            try:
+                await self.broadcast({"type": "ask_human", **request})
+                response = await future
+                await self.broadcast({
+                    "type": "ask_human_answered",
+                    "question_id": request["question_id"],
+                    "response": response,
+                })
+                return response
+            finally:
+                self._pending_question = None
+                if not future.done():
+                    future.cancel()
+
+    def pending_question(self) -> dict | None:
+        """Return the question the task is waiting on, if any."""
+        if self._pending_question is None or self._pending_question[1].done():
+            return None
+        return dict(self._pending_question[0])
+
+    def answer_question(self, response: str, question_id: str | None = None) -> bool:
+        """Hand the user's answer to the waiting task.
+
+        Returns False when no question is open, or when ``question_id`` names
+        a question other than the open one (an answer that arrives late).
+        """
+        if self._pending_question is None or self._pending_question[1].done():
+            return False
+        request, future = self._pending_question
+        if question_id and question_id != request["question_id"]:
+            return False
+        self.last_progress_at = time.monotonic()
+        future.set_result(response)
+        return True
 
     def buffer_event(self, event: dict) -> dict:
         """Stamp + buffer a terminal/out-of-band event WITHOUT awaiting a send.
@@ -2402,21 +2465,25 @@ def create_app(
         # it starts a task; cleared on disconnect.
         active_session: Optional[_TaskSession] = None
 
-        # ── ask_human over WebSocket ──
-        # Queue for receiving human responses from the frontend.
-        ask_human_queue: asyncio.Queue = asyncio.Queue()
+        def watched_session() -> Optional[_TaskSession]:
+            """The session this socket watches, as it stands now.
 
-        async def ws_ask_human_input_fn(question: str) -> str:
-            """Send an ask_human prompt to the frontend and wait for the response."""
-            await sender.send_json({
-                "type": "ask_human",
-                "question": question,
-            })
-            # Block until the frontend sends back an ask_human_response
-            response = await ask_human_queue.get()
-            return response
+            A task started from another socket on the same conversation (a
+            second tab, another device) replaces the session object under the
+            same id and takes its watchers along, this socket included. What
+            the client sends next (Stop, a widget reply, an answer) is meant
+            for that run, not for the finished object this socket still holds.
+            """
+            nonlocal active_session
+            if active_session is not None:
+                current = shared_state['task_sessions'].get(active_session.session_id)
+                if current is not None and sender in current.subscribers:
+                    active_session = current
+            return active_session
 
-        # Import the ContextVar so we can set it per-task.
+        # ask_human questions go through the task session (see
+        # ``_TaskSession.ask_human``). Import the ContextVar so we can set it
+        # per-task.
         from copanion.tools.human_ai_coo.ask_human import ask_human_input_fn_var
 
         # Flush any pending scheduler deliveries on connect
@@ -2737,6 +2804,7 @@ def create_app(
                 # Receive message from client
                 data = await websocket.receive_json()
                 msg_type = data.get("type", "task")
+                watched_session()
 
                 # Handle keepalive ping — frontend pings periodically to
                 # detect silently-dropped connections (proxy idle timeouts).
@@ -2833,6 +2901,22 @@ def create_app(
                         for request, future in sess._pending_widgets.values()
                         if not future.done()
                     ]
+                    # A question the task is still waiting on. The client may
+                    # have seen it before (a reload, a look at another
+                    # conversation), in which case it is not part of the
+                    # replay: say again that it is open.
+                    open_question = sess.pending_question()
+                    question_restores = [
+                        {
+                            "type": "ask_human", **open_question,
+                            "session_id": sess.session_id, "stream_id": sess.stream_id,
+                            "replayed": True, "pending": True,
+                        }
+                    ] if open_question is not None and not any(
+                        ev.get("type") == "ask_human"
+                        and ev.get("question_id") == open_question["question_id"]
+                        for ev in pending
+                    ) else []
                     logger.info(
                         f"WS subscribed connection_id={connection_id} "
                         f"session={session_id} "
@@ -2844,12 +2928,16 @@ def create_app(
                     await sender.send_json_wait({
                         "type": "subscribed",
                         "active": sess.is_active(),
-                        "replay_count": len(pending) + len(progress_restores) + len(widget_restores),
+                        "replay_count": (
+                            len(pending) + len(progress_restores)
+                            + len(widget_restores) + len(question_restores)
+                        ),
                         "session_id": session_id,
                         "stream_id": sess.stream_id,
                         "cursor_reset": cursor_reset,
                         "status_snapshot": sess.status_snapshot(),
                     })
+                    overtaken = False
                     while True:
                         pending = [
                             ev for ev in sess.events
@@ -2857,7 +2945,8 @@ def create_app(
                         ]
                         for ev in pending:
                             replay_ev = dict(ev)
-                            replay_ev["replayed"] = True
+                            if not overtaken:
+                                replay_ev["replayed"] = True
                             await sender.send_json_wait(replay_ev)
                             replay_after = max(
                                 replay_after,
@@ -2885,11 +2974,30 @@ def create_app(
                                 if (waiting is not None and not waiting[1].done()
                                         and waiting[0]["invocation_id"] == restored["widget"]["invocation_id"]):
                                     await sender.send_json_wait(restored)
+                            for restored in question_restores:
+                                waiting = sess.pending_question()
+                                if (waiting is not None
+                                        and waiting["question_id"] == restored["question_id"]):
+                                    await sender.send_json_wait(restored)
                             progress_restores = []
                             widget_restores = []
+                            question_restores = []
                             if any(
                                 ev.get("seq", 0) > replay_after for ev in sess.events
                             ):
+                                continue
+                            current = sessions.get(session_id)
+                            if (current is not None and current is not sess
+                                    and current.subscribers is sess.subscribers):
+                                # A task started from another socket replaced
+                                # the session while this replay was being
+                                # sent. Its events so far were broadcast before
+                                # this socket was a watcher: send them now, as
+                                # the live events they are for this client
+                                # (the numbering carries on across the two).
+                                sess = current
+                                active_session = sess
+                                overtaken = True
                                 continue
                             sess.subscribers.add(sender)
                             break
@@ -3044,11 +3152,31 @@ def create_app(
                         })
                     continue
 
-                # Handle ask_human response from frontend
+                # Handle ask_human response from frontend. The answer goes
+                # to the session this socket is watching, whichever socket
+                # the task was started from.
                 if msg_type == "ask_human_response":
                     response_text = data.get("response", "")
-                    await ask_human_queue.put(response_text)
-                    logger.info(f"Received ask_human response from frontend ({len(response_text)} chars)")
+                    sess = active_session
+                    delivered = (
+                        sess is not None
+                        and (data.get("session_id") or sess.session_id) == sess.session_id
+                        and sess.answer_question(response_text, data.get("question_id"))
+                    )
+                    if delivered:
+                        logger.info(
+                            f"Received ask_human response from frontend "
+                            f"(session={sess.session_id}, {len(response_text)} chars)"
+                        )
+                    else:
+                        logger.warning(
+                            "Dropped an ask_human response: no question is open "
+                            f"(session={sess.session_id if sess else None})"
+                        )
+                        await sender.send_json({
+                            "type": "info",
+                            "message": "Copanion is not waiting for an answer; the reply was not used.",
+                        })
                     continue
 
                 # Handle regular task
@@ -3099,6 +3227,14 @@ def create_app(
                     next_seq=(existing._next_seq if existing is not None else 1),
                     stream_id=(existing.stream_id if existing is not None else None),
                 )
+                if existing is not None:
+                    # Everyone watching this conversation keeps watching it:
+                    # a second tab or another device must see the run that
+                    # this socket starts, or it keeps an out-of-date thread
+                    # and later saves it over this one. The set itself is
+                    # handed over, so a socket that still holds the replaced
+                    # object leaves the right set when it goes.
+                    sess.subscribers = existing.subscribers
                 sessions[session_id] = sess
                 # Detach this WS from any prior session it was watching
                 if active_session and active_session is not sess:
@@ -3124,18 +3260,18 @@ def create_app(
                     "type": "status",
                     "message": "Starting task execution",
                 })
-                # Set the ContextVar so the ask_human tool routes through
-                # the WebSocket.  asyncio.create_task copies the current
-                # context, so the spawned task inherits this value without
-                # polluting other tasks / channels.
-                ask_human_input_fn_var.set(ws_ask_human_input_fn)
-
+                # Set the ContextVars so the ask_human tool and widgets reach
+                # the user through the task session. asyncio.create_task
+                # copies the current context, so the spawned task inherits
+                # these values without polluting other tasks / channels.
                 # Run task in background so we can still receive messages
+                ask_human_token = ask_human_input_fn_var.set(sess.ask_human)
                 widget_token = widget_input_fn_var.set(sess.request_widget)
                 try:
                     sess.task = asyncio.create_task(run_agent_task(sess, task, task_images))
                 finally:
                     widget_input_fn_var.reset(widget_token)
+                    ask_human_input_fn_var.reset(ask_human_token)
 
         except Exception as e:
             # Distinguish "client just closed the connection" (normal:
@@ -3168,6 +3304,7 @@ def create_app(
             # Detach from the session but DO NOT cancel the task — a refreshed
             # tab or a re-opened laptop should be able to call back in via
             # `subscribe` and pick up exactly where it left off.
+            watched_session()
             if active_session is not None:
                 active_session.subscribers.discard(sender)
                 if active_session.is_active():

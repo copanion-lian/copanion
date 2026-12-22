@@ -5,6 +5,7 @@ const state = {
     iaiWidgetHosts: new Map(),
     isStreaming: false,
     waitingForHumanInput: false,  // True when ask_human is waiting for user response
+    pendingQuestionId: '',  // The question the reply box answers (server's question_id)
     stopRequested: false,         // Stop was pressed and the run has not ended yet
     ws: null,
     wsReconnectAttempts: 0,
@@ -78,6 +79,9 @@ const state = {
     // session id rather than a fresh one. Reset to false by clearConversation
     // (new chat) and by sendMessage after the first send in this slot.
     viewingHistory: false,
+    // How far into the server's event stream the thread on screen goes:
+    // {sessionId, streamId, seq}. See "What this tab has taken in" below.
+    seen: null,
     displayName: null  // User display name from gateway
 };
 
@@ -121,20 +125,34 @@ function getOrCreateSessionId() {
 function sendSubscribe() {
     if (!state.sessionId) return;
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    const cursor = seenCursor();
     try {
         state.ws.send(JSON.stringify({
             type: 'subscribe',
             session_id: state.sessionId,
-            last_seen_seq: getLastSeenSeq(state.sessionId),
-            stream_id: getSeenStreamId(state.sessionId),
+            last_seen_seq: cursor.seq,
+            stream_id: cursor.streamId,
         }));
     } catch (e) {
         console.warn('subscribe send failed:', e);
     }
 }
 
-// Per-session replay cursors survive refresh as {sessionId: {streamId, seq}}.
-// Legacy numeric cursors are reset when the server supplies its stream identity.
+// ---- What this tab has taken in ----
+//
+// Every event of a conversation carries a number (`seq`) in the server's
+// stream for it. The page keeps the highest number it has applied to the
+// thread on screen and asks the server only for what comes after it.
+//
+// That number describes one copy of the conversation: the thread on screen
+// in this tab, and the copy this tab saves in the browser, which records it
+// (`seen`). It used to live apart from both, in one map shared by every tab
+// that each event moved at once. A second tab then loaded a saved copy that
+// could be two seconds old, asked the server to carry on from the newest
+// event the first tab had seen, and never got the events in between.
+//
+// The shared map is still read for conversations saved before the number
+// was kept with them.
 const _SEEN_SEQ_KEY = 'copanion.lastSeenSeq';
 
 function _loadSeenSeqMap() {
@@ -150,35 +168,59 @@ function _saveSeenSeqMap(map) {
     try { localStorage.setItem(_SEEN_SEQ_KEY, JSON.stringify(map)); } catch (_) {}
 }
 
-function getLastSeenSeq(sessionId) {
-    if (!sessionId) return 0;
-    const cursor = _loadSeenSeqMap()[sessionId];
-    return typeof cursor === 'number' ? cursor : (cursor?.seq || 0);
+// The cursor a saved conversation carries, or the one the shared map has for
+// its session when it carries none.
+function cursorFrom(sessionId, saved) {
+    let cursor = saved && typeof saved === 'object' ? saved : null;
+    if (!cursor && sessionId) {
+        const legacy = _loadSeenSeqMap()[sessionId];
+        cursor = typeof legacy === 'number' ? {seq: legacy} : (legacy || null);
+    }
+    const seq = Number(cursor && cursor.seq);
+    return {
+        sessionId: sessionId || null,
+        streamId: (cursor && cursor.streamId) || null,
+        seq: seq > 0 ? seq : 0,
+    };
 }
 
-function getSeenStreamId(sessionId) {
-    return _loadSeenSeqMap()[sessionId]?.streamId || null;
+// The cursor of the conversation on screen.
+function seenCursor() {
+    if (!state.seen || state.seen.sessionId !== (state.sessionId || null)) {
+        state.seen = cursorFrom(state.sessionId, null);
+    }
+    return state.seen;
 }
 
+// The server names the stream it is sending. A different one (the server
+// restarted without this conversation's numbering) starts from nothing.
 function rememberSeenStream(sessionId, streamId) {
-    if (!sessionId || !streamId) return;
-    const map = _loadSeenSeqMap();
-    if (map[sessionId]?.streamId !== streamId) {
-        map[sessionId] = {streamId, seq: 0};
-        _saveSeenSeqMap(map);
+    if (!sessionId || !streamId || sessionId !== state.sessionId) return;
+    const cursor = seenCursor();
+    if (cursor.streamId !== streamId) {
+        cursor.streamId = streamId;
+        cursor.seq = 0;
     }
 }
 
-function bumpLastSeenSeq(sessionId, seq, streamId) {
-    if (!sessionId || typeof seq !== 'number') return;
-    if (streamId) rememberSeenStream(sessionId, streamId);
-    const map = _loadSeenSeqMap();
-    const cursor = map[sessionId];
-    const previousSeq = typeof cursor === 'number' ? cursor : (cursor?.seq || 0);
-    if (previousSeq < seq) {
-        map[sessionId] = cursor?.streamId ? {...cursor, seq} : seq;
-        _saveSeenSeqMap(map);
-    }
+// Count an event of the conversation on screen. False when the thread
+// already contains it: the same event can reach a tab twice (live and again
+// in a replay), and a copy adopted from another tab may be ahead of what
+// this tab's socket has delivered so far.
+function takeEvent(data) {
+    rememberSeenStream(data.session_id, data.stream_id);
+    const cursor = seenCursor();
+    if (data.seq <= cursor.seq) return false;
+    cursor.seq = data.seq;
+    scheduleLiveTurnSave();
+    return true;
+}
+
+// True when a saved copy goes further into the same stream than `mine`.
+function cursorAhead(saved, mine) {
+    if (!saved || !saved.streamId || !mine) return false;
+    if (mine.streamId && mine.streamId !== saved.streamId) return false;
+    return Number(saved.seq) > mine.seq;
 }
 
 // DOM Elements
@@ -344,15 +386,30 @@ function loadConversationHistory() {
 }
 
 // Apply only the changed record to the latest history, never a tab's stale list.
-function saveConversationHistory(conversation = null, deletedId = null) {
-    const history = readConversationHistory().filter(c => c.id !== deletedId);
+//
+// The thread of a conversation (its messages, the log of a turn that is
+// still running) is saved together with the number of events it contains
+// (`seen`), and by saveCurrentConversation() alone: it passes `thread`.
+// Whatever else writes a conversation notes one detail on it (its workspace,
+// the files open beside it), on a record this tab has held since it last
+// read or saved the history. The thread in that record may be behind the
+// saved one, so the saved thread stays.
+function saveConversationHistory(conversation = null, deletedId = null, latest = null, {thread = false} = {}) {
+    const history = (latest || readConversationHistory()).filter(c => c.id !== deletedId);
     if (conversation && !isSessionDeleted(conversation.sessionId)) {
         const index = history.findIndex(c => c.id === conversation.id);
         if (index < 0) history.unshift(conversation);
-        else history[index] = conversation;
+        else if (thread) history[index] = conversation;
+        else history[index] = {...conversation, ...savedThread(history[index])};
     }
     state.conversationHistory = history.slice(0, 50);
     writeConversationHistory(state.conversationHistory, conversation ? conversation.id : null);
+}
+
+// The part of a saved conversation that is its thread.
+function savedThread(saved) {
+    const {title, messages, liveTurn, seen, updatedAt} = saved;
+    return {title, messages, liveTurn, seen, updatedAt};
 }
 
 // Saved conversations carry the work log of each turn. If the browser's
@@ -403,7 +460,52 @@ window.addEventListener('storage', event => {
             && !event.key?.startsWith(DELETED_SESSION_PREFIX))) return;
     loadConversationHistory();
     if (isSessionDeleted(state.sessionId)) leaveDeletedConversation();
+    else if (event.key === 'conversationHistory') considerSavedCopy();
 });
+
+// ---- The same conversation open in more than one tab ----
+//
+// Each tab holds its own copy of the thread and saves it whole. The server
+// sends every tab that watches the conversation the same events, so the
+// copies normally agree. They stop agreeing when a tab misses events for
+// longer than the server keeps them (it keeps the current task's only): a
+// connection that was down while another tab had an exchange. Such a tab
+// must not go on from what it has, or its next save would wipe out that
+// exchange. The copy saved in the browser records how far it goes (`seen`);
+// one that goes further than this tab's thread is taken over, and never
+// overwritten.
+
+// The newest saved copy of the conversation on screen, if it goes further
+// into the event stream than the thread here.
+function newerSavedCopy() {
+    if (!state.sessionId) return null;
+    const saved = readConversationHistory().find(c => c.sessionId === state.sessionId);
+    return saved && cursorAhead(saved.seen, seenCursor()) ? saved : null;
+}
+
+// Redraw the thread from that copy and follow the conversation from there.
+function adoptSavedCopy(saved) {
+    state.conversationHistory = readConversationHistory();
+    const viewingHistory = state.viewingHistory;
+    state.currentConversationId = saved.id;
+    loadConversation(saved.id, {adopt: true});
+    state.viewingHistory = viewingHistory;
+}
+
+// Another tab saved the conversation that is on screen here. While this tab
+// is following a run it receives the same events itself. At rest, a copy
+// that is still ahead after a moment holds something this tab did not get.
+let _adoptTimer = null;
+function considerSavedCopy() {
+    if (_adoptTimer || !newerSavedCopy()) return;
+    _adoptTimer = setTimeout(() => {
+        _adoptTimer = null;
+        if (state.isStreaming || state.waitingForHumanInput
+                || document.querySelector('.message.assistant.streaming')) return;
+        const saved = newerSavedCopy();
+        if (saved) adoptSavedCopy(saved);
+    }, 600);
+}
 
 // Generate a unique conversation ID
 function generateConversationId() {
@@ -424,14 +526,27 @@ function getConversationTitle(messages) {
 // Save current conversation to history
 function saveCurrentConversation() {
     if (state.messages.length === 0 || isSessionDeleted(state.sessionId)) return;
-    
-    const existing = state.conversationHistory.find(c => c.id === state.currentConversationId);
+
+    const history = readConversationHistory();
+    // One conversation per session: a tab that showed this session before it
+    // had a saved copy joins the copy another tab has made since.
+    const existing = history.find(c => c.id === state.currentConversationId)
+        || (state.currentConversationId ? null : history.find(c => c.sessionId === state.sessionId));
+    const cursor = seenCursor();
+    // Another tab's copy goes further than this thread does: it stays. This
+    // tab is about to catch up (the same events are on their way to it) and
+    // saves again then.
+    if (existing && cursorAhead(existing.seen, cursor)) return;
     const now = new Date().toISOString();
     const conversation = {
         ...existing,
-        id: state.currentConversationId || generateConversationId(),
+        id: state.currentConversationId || existing?.id || generateConversationId(),
         title: getConversationTitle(state.messages),
-        messages: [...state.messages],
+        // The messages as they are now, each one copied. What happens to a
+        // message later (the server's echo of it arrives, files are attached
+        // to it) reaches the saved conversation with the next save and the
+        // count of events that goes with it, not before.
+        messages: state.messages.map(message => ({...message})),
         createdAt: existing?.createdAt || now,
         updatedAt: now,
         // Keep the session that owns this conversation's uploads and workspace.
@@ -439,16 +554,22 @@ function saveCurrentConversation() {
         workspacePath: state.canvasWorkspacePath || '',
         // Work log of the turn that is still running, so a refresh mid-task
         // can rebuild it (the server only replays events it has not sent yet).
-        liveTurn: liveTurnSnapshot() || undefined
+        liveTurn: liveTurnSnapshot() || undefined,
+        // How far into the server's event stream this copy goes. Whoever
+        // loads it (this tab after a refresh, another tab) asks the server
+        // for the events after that.
+        seen: {streamId: cursor.streamId, seq: cursor.seq}
     };
     state.currentConversationId = conversation.id;
-    saveConversationHistory(conversation);
+    saveConversationHistory(conversation, null, history, {thread: true});
+    _savedSeen = {sessionId: cursor.sessionId, streamId: cursor.streamId, seq: cursor.seq};
     renderHistoryList();
 }
 
 // The live turn's log changes with every tool call; saving the whole history
 // on each event would be wasteful, so batch the writes.
 let _liveTurnSaveTimer = null;
+let _savedSeen = null;   // the cursor the saved copy carries: {sessionId, streamId, seq}
 function scheduleLiveTurnSave() {
     if (_liveTurnSaveTimer) return;
     _liveTurnSaveTimer = setTimeout(() => {
@@ -457,16 +578,24 @@ function scheduleLiveTurnSave() {
     }, 2000);
 }
 
+// Save when the saved copy is behind the thread: the running turn has
+// logged more, or events were applied that the copy does not count yet
+// (they would be sent again after a refresh).
 function persistLiveTurn() {
-    if (state.messages.length > 0 && currentLiveTurn()) saveCurrentConversation();
+    if (state.messages.length === 0) return;
+    const cursor = seenCursor();
+    const counted = _savedSeen && _savedSeen.sessionId === cursor.sessionId
+        && _savedSeen.streamId === cursor.streamId && _savedSeen.seq === cursor.seq;
+    if (currentLiveTurn() || !counted) saveCurrentConversation();
 }
 
-// Events handled in the last moments before a refresh are already marked as
-// seen, so the server will not replay them: write the log before leaving.
+// The thread and the number of events it contains are saved together, a
+// moment after they change: write them before leaving.
 window.addEventListener('pagehide', persistLiveTurn);
 
-// Load a conversation from history
-function loadConversation(conversationId) {
+// Load a conversation from history. `adopt` redraws the conversation that is
+// already on screen from a newer saved copy and leaves the panel as it is.
+function loadConversation(conversationId, options = {}) {
     const conversation = state.conversationHistory.find(c => c.id === conversationId);
     if (!conversation || isSessionDeleted(conversation.sessionId)) return;
     
@@ -476,11 +605,17 @@ function loadConversation(conversationId) {
     }
     
     state.currentConversationId = conversationId;
-    state.messages = orderProgressDetails([...conversation.messages]);
+    // The thread goes on from copies of the saved messages: the saved
+    // conversation stays as it was saved, event count included.
+    state.messages = orderProgressDetails(conversation.messages.map(message => ({...message})));
 
     // Keep refresh, uploads and WebSocket subscriptions on the selected session.
     state.sessionId = conversation.sessionId || conversationId;
     rememberSessionId(state.sessionId);
+    // The thread is drawn from this copy; the server continues it from the
+    // event this copy ends with.
+    state.seen = cursorFrom(state.sessionId, conversation.seen);
+    _savedSeen = conversation.seen ? {...state.seen} : null;
     state.viewingHistory = true;
     loadUploadedFiles();  // Load files for this session
 
@@ -490,7 +625,11 @@ function loadConversation(conversationId) {
     // session we were subscribed to before. Crucial when the user opens a
     // history tab while another tab's task is still running — without
     // this, that task's events would render into the wrong tab.
+    // A question the conversation being left was waiting on stays open on
+    // the server; this box no longer answers it.
     state.isStreaming = false;
+    state.waitingForHumanInput = false;
+    messageInput.placeholder = PLACEHOLDER.idle;
     setActionButtonSend();
     sendSubscribe();
     
@@ -512,16 +651,23 @@ function loadConversation(conversationId) {
     // The panel itself stays as the user left it; a dot on its button says
     // there are files to look at.
     const savedWsPath = conversation.workspacePath || '';
-    state.panelDismissed = false;
-    if (savedWsPath) {
-        if (state.canvasWorkspacePath && state.canvasWorkspacePath !== savedWsPath) {
-            state.canvasWorkspacePath = '';
+    if (options.adopt) {
+        // Same conversation: the panel, and a file being edited in it, stay.
+        if (savedWsPath && savedWsPath !== state.canvasWorkspacePath) {
+            setTimeout(() => openCanvas(savedWsPath, {reveal: false}), 50);
         }
-        // Defer until after the messages re-render.
-        setTimeout(() => openCanvas(savedWsPath, {reveal: false}), 50);
     } else {
-        closeCanvas();
-        setRightPanelVisible(false);
+        state.panelDismissed = false;
+        if (savedWsPath) {
+            if (state.canvasWorkspacePath && state.canvasWorkspacePath !== savedWsPath) {
+                state.canvasWorkspacePath = '';
+            }
+            // Defer until after the messages re-render.
+            setTimeout(() => openCanvas(savedWsPath, {reveal: false}), 50);
+        } else {
+            closeCanvas();
+            setRightPanelVisible(false);
+        }
     }
 
     updateStepsStatus('idle', 'History');
@@ -1908,7 +2054,12 @@ function connectWebSocket() {
         // Re-attach to any in-flight task for this browser session. The
         // server replies with `{type:"subscribed", active, replay_count}`
         // and (if active) replays buffered events with `replayed:true`.
-        sendSubscribe();
+        // While the connection was down another tab may have had a whole
+        // exchange in this conversation, which the server no longer replays:
+        // start from that tab's saved copy then.
+        const newer = newerSavedCopy();
+        if (newer) adoptSavedCopy(newer);
+        else sendSubscribe();
 
         // Send a ping every 5 minutes to keep the worker alive while the page is open
         if (state.wsPingInterval) clearInterval(state.wsPingInterval);
@@ -2247,12 +2398,15 @@ function handleWebSocketMessage(data) {
         return;
     }
 
-    // Persist the highest seq we've processed for this session so a future
-    // re-subscribe (tab switch, refresh) tells the server not to replay
-    // events we have already rendered. Done BEFORE dispatch so even an
-    // event handler that throws still records progress.
+    // Note the highest seq applied to this thread so a future re-subscribe
+    // (tab switch, refresh) tells the server not to replay events it already
+    // shows. Done BEFORE dispatch so even an event handler that throws still
+    // records progress. An event the thread already contains stops here.
     if (data && typeof data.seq === 'number' && data.session_id) {
-        bumpLastSeenSeq(data.session_id, data.seq, data.stream_id);
+        if (!takeEvent(data)) {
+            console.log(`Dropping event ${data.seq} (${data.type}): already in this thread`);
+            return;
+        }
     }
 
     switch (data.type) {
@@ -2290,6 +2444,10 @@ function handleWebSocketMessage(data) {
                 // The page has just re-synced with the server and cannot tell
                 // whether an earlier Stop got through; offer Stop again.
                 state.stopRequested = false;
+                // Nor whether a question it was showing is still open: the
+                // server says so right after the replay if it is (ask_human
+                // with `pending`), and the reply box comes back then.
+                state.waitingForHumanInput = false;
                 setActionButtonStop();
                 updateStepsStatus('running', 'Running');
             } else {
@@ -2349,21 +2507,27 @@ function handleWebSocketMessage(data) {
             }
             const taskText = data.task || '';
             if (!taskText) break;
-            const lastUser = [...state.messages].reverse().find(m => m.role === 'user');
-            if (lastUser && lastUser.content === taskText) break;
-            // Remove the welcome card if still showing.
-            const welcome = messagesContainer.querySelector('.welcome-message');
-            if (welcome) welcome.remove();
-            const ts = data.started_at
-                ? new Date(data.started_at * 1000).toISOString()
-                : new Date().toISOString();
-            const msgEl = createMessageElement('user', taskText, false, ts);
-            messagesContainer.appendChild(msgEl);
-            state.messages.push({ role: 'user', content: taskText, timestamp: ts });
-            // Persist the reconstructed conversation so it shows in the
-            // history list even if the user never receives final_result.
-            saveCurrentConversation();
-            scrollToBottom();
+            if (!claimOwnMessage(taskText, 'task', data.seq)) {
+                // Remove the welcome card if still showing.
+                const welcome = messagesContainer.querySelector('.welcome-message');
+                if (welcome) welcome.remove();
+                const ts = data.started_at
+                    ? new Date(data.started_at * 1000).toISOString()
+                    : new Date().toISOString();
+                const msgEl = createMessageElement('user', taskText, false, ts);
+                messagesContainer.appendChild(msgEl);
+                state.messages.push({
+                    role: 'user', content: taskText, timestamp: ts,
+                    ...(typeof data.seq === 'number' ? {echoed: data.seq} : {}),
+                });
+                // Persist the reconstructed conversation so it shows in the
+                // history list even if the user never receives final_result.
+                saveCurrentConversation();
+                scrollToBottom();
+            }
+            // A task this tab did not send and is not yet following: it was
+            // started from another tab or device. Follow it like one's own.
+            if (!data.replayed && !state.isStreaming) followRunStartedElsewhere();
             break;
         }
 
@@ -2533,9 +2697,21 @@ function handleWebSocketMessage(data) {
             updateIaiWidget({...data, action: 'error'});
             break;
 
-        case 'steer_received':
+        case 'steer_received': {
+            // The server's word that guidance reached the run. Sent from this
+            // tab, it is already in the thread; from another tab or device it
+            // joins the thread here.
+            const guidance = String(data.message || '');
+            if (guidance && !claimOwnMessage(guidance, 'steer', data.seq)) {
+                showSteerMessage(guidance, {
+                    timestamp: data.received_at ? new Date(data.received_at * 1000).toISOString() : null,
+                    echoed: data.seq,
+                });
+                scrollToBottom();
+            }
             updateStepsStatus('running', 'Steer queued');
             break;
+        }
 
         case 'steer_applied':
             // The running task has now read the guidance.
@@ -2567,7 +2743,11 @@ function handleWebSocketMessage(data) {
 
         case 'ask_human':
             // Agent is asking the user a question via ask_human tool
-            handleAskHuman(data.question);
+            handleAskHuman(data);
+            break;
+
+        case 'ask_human_answered':
+            handleQuestionAnswered(data);
             break;
 
         case 'error':
@@ -3379,44 +3559,151 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
     messageInput.focus();
 }
 
+// The server echoes what a user sends (a task, guidance for the running
+// task) to everyone watching the conversation. In the tab that sent it the
+// message is already in the thread, marked as waiting for that echo: settle
+// it and report that nothing needs drawing. Anywhere else (another tab,
+// another device, this tab after it took over a copy without the message)
+// there is no such message and the caller draws it.
+function claimOwnMessage(text, kind, seq) {
+    const settle = message => {
+        delete message.awaitingEcho;
+        if (typeof seq === 'number') message.echoed = seq;
+        return true;
+    };
+    const users = state.messages.filter(m => m && m.role === 'user');
+    const waiting = users.find(m => m.awaitingEcho === kind && m.content === text);
+    if (waiting) return settle(waiting);
+    // Conversations saved before messages were marked: the last thing the
+    // user said, if it reads the same and nothing has settled it yet.
+    const last = users[users.length - 1];
+    if (last && last.content === text && !last.awaitingEcho
+            && last.echoed === undefined && !last.answersQuestion) {
+        return settle(last);
+    }
+    return false;
+}
+
+// A run started from another tab or device has reached this one.
+function followRunStartedElsewhere() {
+    clearStepsPanel();
+    state.currentPlan = null;
+    state.currentTurnStep = null;
+    state.waitingForHumanInput = false;
+    state.pendingQuestionId = '';
+    state.stopRequested = false;
+    state.isStreaming = true;
+    setActionButtonStop();
+    updateStepsStatus('running', 'Running');
+    updateConversationStatus('Starting…');
+}
+
+// Guidance for the running task, as a message in the thread. The work logged
+// so far stays above it; the turn carries on below.
+function showSteerMessage(content, {timestamp = null, echoed, awaitingEcho} = {}) {
+    const at = timestamp || new Date().toISOString();
+    splitLiveTurnForInsert();
+    messagesContainer.appendChild(createMessageElement('user', content, false, at));
+    state.messages.push({
+        role: 'user', content, timestamp: at,
+        ...(awaitingEcho ? {awaitingEcho} : {}),
+        ...(typeof echoed === 'number' ? {echoed} : {}),
+    });
+    saveCurrentConversation();
+    // Keep the in-progress turn below the steering message.
+    keepStreamingTurnLast();
+}
+
 // Handle a result delivered from a background scheduled task
 // Handle ask_human: show the agent's question in the main chat and activate
 // the main input box so the user can respond naturally.
-function handleAskHuman(question) {
-    console.log('Agent is asking for human input:', question);
-    const deliveredAt = new Date().toISOString();
-    const text = String(question || '');
+//
+// The server keeps the question open until someone answers it and says so
+// again to every client that subscribes meanwhile (`pending: true`): after a
+// reload, after a look at another conversation, in a second tab. The question
+// is then already in the saved transcript, and only the waiting state has to
+// come back.
+function handleAskHuman(data) {
+    const questionId = String(data.question_id || '');
+    const text = String(data.question || '');
+    const shown = !!questionId && state.messages.some(m => m.askHuman && m.questionId === questionId);
+    const answered = !!questionId && state.messages.some(m => m.role === 'user' && m.answersQuestion === questionId);
+    // A replay of a question this transcript has already answered; the
+    // events that follow it carry on from there.
+    if (answered && !data.pending) return;
 
-    // The question closes this stretch of work: fold the log above it. The
-    // turn carries on in a new bubble once the user has answered.
-    let assistantMsg = document.querySelector('.message.assistant.streaming');
-    let saved = null;
-    if (assistantMsg) {
-        const turn = currentLiveTurn();
-        if (turn && (turn.hasEntries() || turn.held)) saved = turn.finish({outcome: 'worked'});
-        else if (turn) turn.discard();
-        settleMessageElement(assistantMsg, text, deliveredAt);
+    if (!shown) {
+        const deliveredAt = new Date().toISOString();
+        // The question closes this stretch of work: fold the log above it. The
+        // turn carries on in a new bubble once the user has answered.
+        let assistantMsg = document.querySelector('.message.assistant.streaming');
+        let saved = null;
+        if (assistantMsg) {
+            const turn = currentLiveTurn();
+            if (turn && (turn.hasEntries() || turn.held)) saved = turn.finish({outcome: 'worked'});
+            else if (turn) turn.discard();
+            settleMessageElement(assistantMsg, text, deliveredAt);
+        } else {
+            // No streaming message — create a fresh assistant message
+            assistantMsg = createMessageElement('assistant', text, false, deliveredAt);
+            messagesContainer.appendChild(assistantMsg);
+        }
+        markMessage(assistantMsg, 'ask');
+        state.messages.push({
+            role: 'assistant', content: text, timestamp: deliveredAt, askHuman: true,
+            ...(questionId ? {questionId} : {}),
+            ...(saved || {})
+        });
+        saveCurrentConversation();
     } else {
-        // No streaming message — create a fresh assistant message
-        assistantMsg = createMessageElement('assistant', text, false, deliveredAt);
-        messagesContainer.appendChild(assistantMsg);
+        // The question is on screen. Re-subscribing put a "Working…" bubble
+        // under it, which no longer applies: the run is waiting for the user.
+        removeEmptyStreamingStatusBubble();
     }
-    markMessage(assistantMsg, 'ask');
-    state.messages.push({
-        role: 'assistant', content: text, timestamp: deliveredAt, askHuman: true,
-        ...(saved || {})
-    });
-    saveCurrentConversation();
 
     // Enable the main input box for the user's response
+    state.pendingQuestionId = questionId;
     state.isStreaming = false;
     state.waitingForHumanInput = true;
     setActionButtonSend();
     updateStepsStatus('idle', 'Waiting for your input');
     messageInput.placeholder = PLACEHOLDER.reply;
-    messageInput.focus();
+    // A question that arrives is the next thing to act on; one that is only
+    // being restored should not pull the focus away from what the user is doing.
+    if (!data.pending) messageInput.focus();
 
-    scrollToBottom();
+    if (!shown) scrollToBottom();
+}
+
+// The server's word that a question has been answered. In the tab that sent
+// the answer this changes nothing. Another client watching the conversation
+// (a second tab, or this one catching up after a reload) shows the reply and
+// goes back to following the run.
+function handleQuestionAnswered(data) {
+    const questionId = String(data.question_id || '');
+    const known = !!questionId && state.messages.some(m => m.role === 'user' && m.answersQuestion === questionId);
+    if (!known) {
+        const reply = String(data.response || '');
+        const timestamp = new Date().toISOString();
+        splitLiveTurnForInsert();
+        messagesContainer.appendChild(createMessageElement('user', reply, false, timestamp));
+        state.messages.push({
+            role: 'user', content: reply, timestamp,
+            ...(questionId ? {answersQuestion: questionId} : {}),
+        });
+        saveCurrentConversation();
+        keepStreamingTurnLast();
+        scrollToBottom();
+    }
+    if (state.waitingForHumanInput && (!state.pendingQuestionId || state.pendingQuestionId === questionId)) {
+        state.waitingForHumanInput = false;
+        state.pendingQuestionId = '';
+        state.isStreaming = true;
+        if (!state.turnStartedAt) state.turnStartedAt = Date.now();
+        setActionButtonStop();
+        updateStepsStatus('running', 'Resuming...');
+        updateConversationStatus('Working…');
+    }
 }
 
 function handleScheduledResult(data) {
@@ -4394,10 +4681,20 @@ async function sendMessage() {
     // When the agent is waiting for user input via ask_human, the next
     // message from the user is sent as a response, not a new task.
     if (state.waitingForHumanInput) {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+            // The answer cannot reach the run. It stays in the box, to be
+            // sent after reconnecting; the question is still open then.
+            showNotification('Reconnect before replying to Copanion', 'error');
+            return;
+        }
         // Add the user's answer to the chat
+        const questionId = state.pendingQuestionId;
         const userMessage = createMessageElement('user', content);
         messagesContainer.appendChild(userMessage);
-        state.messages.push({ role: 'user', content: content, timestamp: new Date().toISOString() });
+        state.messages.push({
+            role: 'user', content: content, timestamp: new Date().toISOString(),
+            ...(questionId ? {answersQuestion: questionId} : {}),
+        });
 
         // Persist immediately — if the WS dies before the agent emits
         // its next event, the user's reply is still in the localStorage
@@ -4410,15 +4707,16 @@ async function sendMessage() {
         autoResizeTextarea();
 
         // Send response via WebSocket
-        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-            state.ws.send(JSON.stringify({
-                type: 'ask_human_response',
-                response: content,
-            }));
-        }
+        state.ws.send(JSON.stringify({
+            type: 'ask_human_response',
+            response: content,
+            session_id: state.sessionId,
+            ...(questionId ? {question_id: questionId} : {}),
+        }));
 
         // Resume streaming state — the agent will continue execution
         state.waitingForHumanInput = false;
+        state.pendingQuestionId = '';
         state.isStreaming = true;
         state.turnStartedAt = Date.now();
         setActionButtonStop();
@@ -4458,7 +4756,9 @@ async function sendMessage() {
     state.messages.push({
         role: 'user',
         content: content,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
+        // Until the server echoes the task back (see claimOwnMessage).
+        awaitingEcho: 'task'
     });
 
     // Save the conversation NOW — before sending to the server. Long
@@ -4527,6 +4827,10 @@ async function sendMessage() {
             // steps panel will not update in the meantime.
             console.warn('WebSocket still not connected, falling back to HTTP');
             showNotification('Live updates are unavailable. The answer will appear when the task finishes.', 'info');
+            // Nothing is echoed back on this path.
+            state.messages.forEach(m => {
+                if (m.awaitingEcho === 'task' && m.content === content) delete m.awaitingEcho;
+            });
             setActionButtonSend();
             await sendMessageHTTP(content);
         }
@@ -4585,22 +4889,11 @@ function sendSteerMessage(content) {
     }
     // Steering is a live amendment to the current task, not a new task.
     // Keep it in the transcript so refresh/reconnect preserves what the user
-    // asked Copanion to change while work was in progress. The work logged
-    // so far stays above it; the turn carries on below.
-    splitLiveTurnForInsert();
-    const userMessage = createMessageElement('user', content);
-    messagesContainer.appendChild(userMessage);
-    state.messages.push({
-        role: 'user',
-        content: content,
-        timestamp: new Date().toISOString()
-    });
-    saveCurrentConversation();
+    // asked Copanion to change while work was in progress.
+    showSteerMessage(content, {awaitingEcho: 'steer'});
 
     messageInput.value = '';
     autoResizeTextarea();
-    // Keep the in-progress turn below the user's steering message.
-    keepStreamingTurnLast();
     scrollToBottom(true);
 
     state.ws.send(JSON.stringify({
