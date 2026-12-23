@@ -74,7 +74,6 @@ const state = {
     // message in; the bubble that continues the turn takes them over.
     carriedCalls: null,
     subagentProgress: new Map(),
-    subagentProgressTruncated: false,
     theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
     conversationHistory: [],
     currentConversationId: null,
@@ -2629,7 +2628,6 @@ function handleWebSocketMessage(data) {
             state.currentPlan = null;
             state.currentTurnStep = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
 
             // Action-button state ALWAYS follows the server's `active`
             // flag, regardless of replay count. Otherwise: switch back
@@ -2669,13 +2667,10 @@ function handleWebSocketMessage(data) {
 
             if (active) {
                 state.currentPlan = snapshot.plan || null;
-                window.Activity?.setPlan(state.currentPlan);
-                state.subagentProgressTruncated = !!snapshot.subagents_truncated;
                 for (const child of (snapshot.subagents || [])) {
                     updateSubagentProgress(child, false);
                 }
-                const activeChildren = [...state.subagentProgress.values()]
-                    .filter(item => item.status === 'running').length;
+                const activeChildren = state.subagentProgress.size;
                 updateConversationStatus(turnStatus(
                     activeChildren > 0
                         ? `${activeChildren} subagent${activeChildren === 1 ? '' : 's'} active`
@@ -2804,8 +2799,7 @@ function handleWebSocketMessage(data) {
 
         case 'subagent_progress': {
             updateSubagentProgress(data);
-            const activeChildren = [...state.subagentProgress.values()]
-                .filter(item => item.status === 'running').length;
+            const activeChildren = state.subagentProgress.size;
             updateConversationStatus(turnStatus(
                 activeChildren > 0
                     ? `${activeChildren} subagent${activeChildren === 1 ? '' : 's'} active`
@@ -2861,7 +2855,6 @@ function handleWebSocketMessage(data) {
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             state.waitingForHumanInput = false;
             messageInput.placeholder = PLACEHOLDER.idle;
             setActionButtonSend();
@@ -2874,7 +2867,6 @@ function handleWebSocketMessage(data) {
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             state.waitingForHumanInput = false;
             messageInput.placeholder = PLACEHOLDER.idle;
             setActionButtonSend();
@@ -2962,7 +2954,6 @@ function handleWebSocketMessage(data) {
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             setActionButtonSend();
             break;
 
@@ -2977,7 +2968,6 @@ function handleWebSocketMessage(data) {
         case 'plan_update':
             // Live task plan (CLI-style). Render it in the on-going turn area.
             state.currentPlan = data.plan || null;
-            window.Activity?.setPlan(state.currentPlan);
             renderInlinePlan();
             break;
 
@@ -3351,34 +3341,28 @@ function buildPlanHtml(plan) {
             + `<span class="plan-icon">${icon}</span>`
             + `<span class="plan-desc">${desc}</span></div>`;
     }).join('');
-    const children = [...state.subagentProgress.values()].slice(-5);
-    const hiddenChildren = Math.max(0, state.subagentProgress.size - children.length);
-    const activeChildren = [...state.subagentProgress.values()]
-        .filter(child => child.status === 'running').length;
+    // Only the subagents still at work; the Activity panel keeps the others.
+    const active = [...state.subagentProgress.values()];
+    const children = active.slice(-5);
+    const more = active.length - children.length;
     const childRows = children.map(child => {
-        const status = ['running', 'completed', 'failed', 'stopped'].includes(child.status)
-            ? child.status : 'running';
-        const icon = status === 'completed' ? '✓' : (status === 'failed' ? '!' : (status === 'stopped' ? '–' : '●'));
-        let detail = escapeHtml(String(child.phase || 'working'));
+        let detail = escapeHtml(child.phase);
         if (child.activity && child.activity !== child.phase) {
-            detail += `, <span class="subagent-activity">${escapeHtml(String(child.activity))}</span>`;
+            detail += `, <span class="subagent-activity">${escapeHtml(child.activity)}</span>`;
         }
-        if (Number.isInteger(child.completed) && Number.isInteger(child.total) && child.total > 0) {
+        if (child.completed !== null && child.total > 0) {
             detail += `, <span class="subagent-count">${child.completed}/${child.total}</span>`;
         }
-        return `<div class="turn-subagent subagent-${escapeHtml(status)}">`
-            + `<span class="turn-subagent-icon">${icon}</span>`
-            + `<span class="turn-subagent-label">${escapeHtml(String(child.label || child.childId))}</span>`
+        return `<div class="turn-subagent">`
+            + `<span class="turn-subagent-icon">●</span>`
+            + `<span class="turn-subagent-label">${escapeHtml(child.label)}</span>`
             + `<span class="turn-subagent-detail">${detail}</span></div>`;
     }).join('');
-    const truncationNote = state.subagentProgressTruncated
-        ? `<div class="turn-subagent-more">additional subagents omitted</div>`
-        : '';
     const childBlock = children.length
         ? `<div class="turn-subagents"><div class="turn-subagents-head">`
-            + `<span>Delegated work</span><span>${activeChildren} active</span></div>`
-            + (hiddenChildren ? `<div class="turn-subagent-more">${hiddenChildren} more subagent${hiddenChildren === 1 ? '' : 's'}</div>` : '')
-            + truncationNote + childRows + `</div>`
+            + `<span>Delegated work</span><span>${active.length} active</span></div>`
+            + (more ? `<div class="turn-subagent-more">${more} more subagent${more === 1 ? '' : 's'}</div>` : '')
+            + childRows + `</div>`
         : '';
     const planBlock = steps.length
         ? `<div class="turn-plan-head">`
@@ -3389,31 +3373,19 @@ function buildPlanHtml(plan) {
     return `${planBlock}${childBlock}`;
 }
 
+// Keeps the subagents that are running; one that has ended leaves the list.
 function updateSubagentProgress(data, render = true) {
     const childId = String(data.child_id || data.label || 'subagent');
-    const record = {
-        childId,
-        label: String(data.label || childId).slice(0, 80),
-        phase: String(data.phase || 'working').slice(0, 120),
-        activity: String(data.activity || '').slice(0, 120),
-        status: ['running', 'completed', 'failed', 'stopped'].includes(data.status)
-            ? data.status : 'running',
-        completed: Number.isInteger(data.completed) ? data.completed : null,
-        total: Number.isInteger(data.total) ? data.total : null,
-    };
-    state.subagentProgress.delete(childId);
-    state.subagentProgress.set(childId, record);
-    while (state.subagentProgress.size > 32) {
-        const terminal = [...state.subagentProgress.entries()]
-            .find(([, value]) => value.status !== 'running');
-        if (!terminal) break;
-        state.subagentProgress.delete(terminal[0]);
-        state.subagentProgressTruncated = true;
-    }
-    while (state.subagentProgress.size > 32) {
-        const oldest = state.subagentProgress.keys().next().value;
-        state.subagentProgress.delete(oldest);
-        state.subagentProgressTruncated = true;
+    if (['completed', 'failed', 'stopped'].includes(data.status)) {
+        state.subagentProgress.delete(childId);
+    } else {
+        state.subagentProgress.set(childId, {
+            label: String(data.label || childId).slice(0, 80),
+            phase: String(data.phase || 'working').slice(0, 120),
+            activity: String(data.activity || '').slice(0, 120),
+            completed: Number.isInteger(data.completed) ? data.completed : null,
+            total: Number.isInteger(data.total) ? data.total : null,
+        });
     }
     if (render) renderInlinePlan();
 }
@@ -3844,7 +3816,6 @@ function claimOwnMessage(text, kind, seq) {
 function followRunStartedElsewhere() {
     clearStepsPanel();
     state.currentPlan = null;
-    window.Activity?.setPlan(null);
     state.currentTurnStep = null;
     state.waitingForHumanInput = false;
     state.pendingQuestionId = '';
@@ -5005,10 +4976,8 @@ async function sendMessage() {
     // plan / step from the previous one.
     clearStepsPanel();
     state.currentPlan = null;
-    window.Activity?.setPlan(null);
     state.currentTurnStep = null;
     state.subagentProgress.clear();
-    state.subagentProgressTruncated = false;
     beginTurnFiles();
     
     // Add user message
@@ -5207,7 +5176,6 @@ async function sendMessageHTTP(content) {
 // Reset the per-task indicators before a new task starts.
 function clearStepsPanel() {
     state.subagentProgress.clear();
-    state.subagentProgressTruncated = false;
     updateStepsStatus('idle', 'Ready');
 }
 

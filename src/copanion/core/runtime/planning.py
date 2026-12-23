@@ -20,6 +20,23 @@ from copanion.core.session_runtime import (
 )
 
 
+def public_plan(plan: TaskPlan) -> dict[str, Any]:
+    """The parts of a plan a viewer sees; evidence is left out."""
+    payload = plan.to_dict()
+    return {
+        "goal": payload.get("goal"),
+        "time_strategy": payload.get("time_strategy"),
+        "steps": [
+            {
+                key: step.get(key)
+                for key in ("id", "description", "status", "result", "blocked_reason")
+                if step.get(key) is not None
+            }
+            for step in payload["steps"]
+        ],
+    }
+
+
 class AgentPlanRuntime:
     """Persist and hydrate the live task plan for an Agent-compatible runtime.
 
@@ -64,6 +81,7 @@ class AgentPlanRuntime:
         agent._current_plan = None
         agent._durable_plan_reconcile_pending = False
         agent._durable_plan_loaded_path = None
+        agent._plan_before_run = None
         file_base = agent._plan_file_base_path()
         if not file_base:
             if delete_disk and workspace_root:
@@ -166,7 +184,9 @@ class AgentPlanRuntime:
         if not isinstance(raw_plan, dict):
             return False
         try:
-            agent._current_plan = TaskPlan.from_dict(raw_plan)
+            plan = TaskPlan.from_dict(raw_plan)
+            agent._current_plan = plan
+            agent._plan_before_run = (public_plan(plan), plan.finished_steps())
             plan_path = Path(workspace_root) / "plan.json"
             agent._durable_plan_reconcile_pending = True
             agent._durable_plan_loaded_path = str(plan_path)

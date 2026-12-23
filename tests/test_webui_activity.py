@@ -112,24 +112,42 @@ def test_activity_lists_opens_and_stops_tasks():
         thread.join(timeout=5)
 
 
-def test_activity_shows_the_plan_and_keeps_it_after_the_run():
+def test_the_plan_and_running_subagents_show_in_the_conversation_only():
     server, thread = _serve()
     try:
         with sync_playwright() as playwright:
             browser, page = _open(playwright, server, 1400, 800)
             _answer(page, [])
             page.locator("#toggleActivityBtn").click()
-            page.evaluate("""handleWebSocketMessage({type: 'plan_update', session_id: state.sessionId, plan: {goal: 'g', steps: [
-                {id: 1, description: 'Read the <b>data</b>', status: 'done'}, {id: 2, description: 'Fit it', status: 'doing'}]}})""")
-            listed = page.locator("#activityList")
-            expect(listed).to_contain_text("Progress 1 of 2")
-            expect(listed).to_contain_text("Read the <b>data</b>")
-            page.evaluate("handleWebSocketMessage({type: 'final_result', session_id: state.sessionId, content: 'Done.', steps: 2})")
-            page.wait_for_timeout(500)
-            expect(listed).to_contain_text("Fit it")
-            # Another conversation has another plan.
-            page.evaluate("state.sessionId = 'another'; Activity.refresh()")
-            expect(listed).to_contain_text("Nothing yet")
+
+            def send(event):
+                page.evaluate("event => { handleWebSocketMessage({session_id: state.sessionId, ...event}); }", event)
+
+            def child(name, status="running", phase="working"):
+                send({"type": "subagent_progress", "child_id": name, "label": name, "phase": phase, "status": status})
+
+            send({"type": "status", "message": "Working…"})
+            send({"type": "plan_update", "plan": {"goal": "g", "steps": [
+                {"id": 1, "description": "Read the <b>data</b>", "status": "done"},
+                {"id": 2, "description": "Fit it", "status": "doing"}]}})
+            chat = page.locator(".message.assistant.streaming")
+            expect(chat.locator(".turn-plan-progress")).to_have_text("1/2")
+            expect(chat).to_contain_text("Read the <b>data</b>")
+            expect(page.locator("#activityList")).to_contain_text("Nothing yet")
+
+            # A subagent leaves the list when it has ended, however it ended.
+            rows = chat.locator(".turn-subagent-label")
+            for name in ("one", "two", "three"):
+                child(name)
+            child("one", phase="reading")
+            expect(rows).to_have_text(["one", "two", "three"])
+            child("two", "completed")
+            expect(rows).to_have_text(["one", "three"])
+            expect(chat.locator(".turn-subagents-head")).to_contain_text("2 active")
+            child("one", "failed")
+            child("three", "stopped")
+            expect(chat.locator(".turn-subagents")).to_have_count(0)
+            expect(chat).to_contain_text("Fit it")
             browser.close()
     finally:
         server.shutdown()

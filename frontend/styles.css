@@ -627,8 +627,6 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .turn-subagent-icon { text-align: center; color: var(--primary); font-size: 12px; }
 .turn-subagent-label { font-weight: 500; color: var(--text-0); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .turn-subagent-detail { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
-.turn-subagent.subagent-failed .turn-subagent-icon { color: var(--error); }
-.turn-subagent.subagent-stopped .turn-subagent-icon { color: var(--warning); }
 .turn-subagent-more, .subagent-activity, .subagent-count { color: var(--text-2); }
 .turn-subagent-more { padding-left: 22px; font-size: 12.5px; }
 
@@ -1020,7 +1018,7 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .canvas-tab-content { display: none; flex: 1; min-height: 0; overflow-y: auto; }
 .canvas-tab-content.active { display: flex; flex-direction: column; }
 
-/* Activity (activity.js): the plan and the background tasks. */
+/* Activity (activity.js): background tasks, files and pages. */
 .header-count { color: var(--primary); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .header-count[hidden] { display: none; }
 .activity-panel {
@@ -1032,9 +1030,8 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .activity-header h2 { font-size: 13px; font-weight: 500; }
 .activity-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px 16px; }
 .activity-list h3 { padding: 6px 8px 5px; font-size: 12px; font-weight: 500; color: var(--text-2); }
-.activity-list ul + h3, .activity-plan + h3 { margin-top: 14px; }
+.activity-list ul + h3 { margin-top: 14px; }
 .activity-count { margin-left: 4px; font-weight: 400; font-variant-numeric: tabular-nums; }
-.activity-plan { display: flex; flex-direction: column; gap: 5px; padding: 0 8px; font-size: 13px; }
 .activity-list ul { list-style: none; }
 .activity-empty { max-width: 40ch; padding: 2px 8px 10px; font-size: 12.5px; color: var(--text-2); }
 .activity-more + h3 { margin-top: 14px; }

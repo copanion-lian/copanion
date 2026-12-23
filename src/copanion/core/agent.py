@@ -755,6 +755,9 @@ class Agent(
         self._current_plan: Optional[TaskPlan] = None # Dynamic task plan
         self._durable_plan_reconcile_pending: bool = False
         self._durable_plan_loaded_path: Optional[str] = None
+        # The plan as an earlier request left it, while this one works on it:
+        # its public form and its finished steps. Kept out of plan updates.
+        self._plan_before_run: Optional[tuple[dict, frozenset]] = None
         self._first_step_was_direct: bool = False
         self._current_run_created_at: Optional[float] = None
         # Set once a VisionNotSupportedError reveals the backbone is text-only,
