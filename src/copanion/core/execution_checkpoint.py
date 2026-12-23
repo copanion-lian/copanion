@@ -207,6 +207,7 @@ def prepare_execution_resume(agent, source_session_id):
         agent._bind_active_workspace(str(workspace), source="execution_checkpoint")
         # Do not project an older plan back onto newer workspace artifacts.
         agent._current_plan = plan
+        agent._plan_before_run = None  # the same run goes on: all of it is its own
         if workflow:
             agent.skill_executor.restore_execution_state(workflow)
         execution.budget = budget

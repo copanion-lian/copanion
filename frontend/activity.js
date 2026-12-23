@@ -1,9 +1,9 @@
 // The Activity panel: what Copanion is doing, apart from the files it makes
 // (those are in the side panel).
 //
-// From top to bottom: the plan of the run, the background tasks, the files
-// that were made and the pages that were read. A part with nothing in it is
-// left out.
+// From top to bottom: the background tasks, the files that were made and the
+// pages that were read. A part with nothing in it is left out. The plan of a
+// run is in the conversation.
 //
 // Background tasks are commands left running (a server, a training run) and
 // the subagents sent off. Each can be opened to see what it was asked and what
@@ -45,7 +45,6 @@
     let expanded = null;         // id of the task whose details are open
     let detail = null;           // what the server said about it
     const stopping = new Set();
-    let plan = null;             // {goal, steps} of the last run in this conversation
     let open = false;            // whether the user wants the panel
     const LIST_LIMIT = 5;        // files and pages before "Show all"
     const unfolded = new Set();  // the lists shown whole
@@ -74,7 +73,6 @@
         if (wanted !== session) {
             session = wanted;
             tasks = [];
-            plan = null;
             expanded = detail = null;
             unfolded.clear();
             render();
@@ -186,19 +184,6 @@
             if (task.status === 'failed' && task.exit_code !== null) parts.push(`exit code ${esc(task.exit_code)}`);
         }
         return parts.join(', ');
-    }
-
-    const MARKS = {todo: '○', doing: '●', done: '✓', skipped: '–'};
-    function planBlock() {
-        const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
-        if (!steps.length) return '';
-        const done = steps.filter(step => step.status === 'done' || step.status === 'skipped').length;
-        return `<h3>Progress <span class="activity-count">${done} of ${steps.length}</span></h3><div class="activity-plan">`
-            + steps.map(step => {
-                const status = MARKS[step.status] ? step.status : 'todo';
-                return `<div class="plan-step plan-${status}"><span class="plan-icon">${MARKS[status]}</span>`
-                    + `<span class="plan-desc">${esc(step.description)}</span></div>`;
-            }).join('') + '</div>';
     }
 
     // ── what the thread says ─────────────────────────────────────────
@@ -338,11 +323,11 @@
         const group = (heading, items, other) => items.length
             ? `<h3>${heading}</h3><ul>${items.map(task => row(task, other)).join('')}</ul>` : '';
         const thread = threadBlocks();
-        let html = planBlock() + group('Background tasks', now, false)
+        let html = group('Background tasks', now, false)
             + group('Running from other conversations', elsewhere, true) + group('Ended tasks', ended, false)
             + thread.files + thread.pages;
         if (failed) html = '<p class="activity-empty">Could not load the background tasks. Trying again shortly.</p>' + html;
-        else if (!html) html = '<p class="activity-empty">Nothing yet. Once Copanion starts working, this shows its plan, its background tasks, the files it makes and the pages it reads.</p>';
+        else if (!html) html = '<p class="activity-empty">Nothing yet. Once Copanion starts working, this shows its background tasks, the files it makes and the pages it reads.</p>';
         if (list.dataset.html === html) { fillTimes(); return; }
         // Nor text being selected to copy: that waits until it is let go.
         const selection = getSelection();
@@ -387,11 +372,6 @@
         if (open) setOpen(false);
     }
 
-    function setPlan(next) {
-        plan = next;
-        render();
-    }
-
     // given: {sessionId(), hidePanel(), openFile(path, listed),
     //         conversationTitle(sessionId), notify(text, type), threadEl,
     //         thread(): [{entries, files}], oldest first}
@@ -422,5 +402,5 @@
         refresh();
     }
 
-    window.Activity = {attach, onEvent, refresh, threadChanged, giveWay, setPlan, isOpen: () => open};
+    window.Activity = {attach, onEvent, refresh, threadChanged, giveWay, isOpen: () => open};
 })();
