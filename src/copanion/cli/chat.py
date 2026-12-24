@@ -20,6 +20,7 @@ from loguru import logger
 from copanion.cli.commands import SlashCommandRegistry
 from copanion.cli.commands.base import SlashResult
 from copanion.cli.input_handler import InputHandler
+from copanion.cli.model_choice import ModelChoice
 from copanion.cli.rendering import RendererProtocol, auto_select_renderer
 from copanion.cli.turn_executor import execute_turn
 
@@ -90,7 +91,8 @@ def _build_command_registry() -> SlashCommandRegistry:
         ContextCommand, EnvCommand, VersionCommand,
     )
     from copanion.cli.commands.agent_cmds import (
-        ModelCommand, ToolsCommand, SkillsCommand, MemoryCommand, McpCommand,
+        ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
+        McpCommand,
     )
     from copanion.cli.commands.edit_cmds import RetryCommand, CopyCommand
     from copanion.cli.commands.file_cmds import OpenCommand, RevealCommand
@@ -101,7 +103,8 @@ def _build_command_registry() -> SlashCommandRegistry:
         HistoryCommand, SaveCommand,
         HelpCommand, VerboseCommand, DebugCommand, MultilineCommand,
         ContextCommand, EnvCommand, VersionCommand,
-        ModelCommand, ToolsCommand, SkillsCommand, MemoryCommand, McpCommand,
+        ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
+        McpCommand,
         RetryCommand, CopyCommand,
         OpenCommand, RevealCommand,
     ]:
@@ -123,6 +126,7 @@ class ChatREPL:
         self.renderer: RendererProtocol = None  # type: ignore[assignment]
         self.command_registry: SlashCommandRegistry = None  # type: ignore[assignment]
         self.input_handler: InputHandler = None  # type: ignore[assignment]
+        self.model_choice: ModelChoice | None = None
         self.current_turn: int = 0
         self.total_tool_calls: int = 0
         self._cancel_event = asyncio.Event()
@@ -311,12 +315,14 @@ class ChatREPL:
             json_events=self.args.json_events,
         )
         self.command_registry = _build_command_registry()
+        self.model_choice = ModelChoice(self.agent.llm_client)
 
         from copanion.cli.completers import build_completer
         self.input_handler = InputHandler(
             history_file=os.environ.get("CLI_HISTORY_FILE", "~/.copanion/history"),
             multiline=self.args.multiline,
-            completer=build_completer(self.command_registry),
+            completer=build_completer(self.command_registry, self._slash_context),
+            completes_argument=self.command_registry.completes_argument,
         )
         if self._supports_live_steer_prompt() and hasattr(self.renderer, "enable_prompt_status"):
             self.renderer.enable_prompt_status()
@@ -598,7 +604,12 @@ class ChatREPL:
                 except Exception:
                     pass
 
-            async for event in execute_turn(self.agent, user_input, self._cancel_event):
+            async for event in execute_turn(
+                self.agent,
+                user_input,
+                self._cancel_event,
+                reasoning_effort=self.model_choice.run_effort() if self.model_choice else None,
+            ):
                 etype = event.get("type", "")
 
                 # Enrich plan_task results with the agent's live plan data
@@ -698,10 +709,11 @@ class ChatREPL:
         sys.stdout.write("\n")
         sys.stdout.flush()
 
-    async def _dispatch_slash(self, raw: str) -> SlashResult:
-        """Run a slash command and render the result."""
-        ctx = {
+    def _slash_context(self) -> dict[str, Any]:
+        """What slash commands and their completions can reach."""
+        return {
             "agent": self.agent,
+            "model_choice": self.model_choice,
             "components": self.components,
             "renderer": self.renderer,
             "command_registry": self.command_registry,
@@ -712,7 +724,10 @@ class ChatREPL:
             "skill_executor": getattr(self.components, "skill_executor", None) if self.components else None,
             "mcp_manager": getattr(self.components, "mcp_manager", None) if self.components else None,
         }
-        result = await self.command_registry.dispatch(raw, ctx)
+
+    async def _dispatch_slash(self, raw: str) -> SlashResult:
+        """Run a slash command and render the result."""
+        result = await self.command_registry.dispatch(raw, self._slash_context())
         if result.text:
             self.renderer.render_slash_result(result.text, result.is_error)
         return result

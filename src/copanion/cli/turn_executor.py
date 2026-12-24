@@ -16,14 +16,18 @@ async def execute_turn(
     agent: Agent,
     user_input: str,
     cancel_event: asyncio.Event,
+    *,
+    reasoning_effort: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream agent events for a single turn, supporting Ctrl-C cancellation.
 
     Yields each event dict from ``agent.run_stream()``.  If *cancel_event*
     is set (by the REPL's Ctrl-C handler), the agent is aborted and
-    ``asyncio.CancelledError`` is raised.
+    ``asyncio.CancelledError`` is raised. *reasoning_effort* applies to this
+    turn only; ``None`` keeps the configured one.
     """
     context = getattr(agent, "context", None)
+    selection = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
     events: asyncio.Queue[object] = asyncio.Queue()
     terminal = object()
 
@@ -38,9 +42,10 @@ async def execute_turn(
                 user_input,
                 context=context,
                 on_tool_event=side_channel.emit,
+                **selection,
             )
             if context is not None
-            else agent.run_stream(user_input, on_tool_event=side_channel.emit)
+            else agent.run_stream(user_input, on_tool_event=side_channel.emit, **selection)
         )
         try:
             async for event in stream:

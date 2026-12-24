@@ -339,6 +339,67 @@ async def test_cli_model_command_switches_the_live_client(monkeypatch):
     assert failed.is_error
 
 
+# ── CLI /model list, /effort and completion ─────────────────────────────
+
+
+def described_models(request):
+    """An endpoint that names the effort levels of each model."""
+    levels = {DEFAULT_MODEL: ["low", "high", "max"], OTHER_MODEL: ["low"], UNKNOWN_MODEL: []}
+    return httpx.Response(200, json={"object": "list", "data": [
+        {"id": name, "object": "model",
+         "capabilities": {"supportedEfforts": efforts}}
+        for name, efforts in levels.items()
+    ]})
+
+
+def chat_commands(monkeypatch, provider):
+    from copanion.cli.chat import _build_command_registry
+    from copanion.cli.model_choice import ModelChoice
+
+    monkeypatch.setenv("OPENAI_MODEL", DEFAULT_MODEL)
+    client = AccountedModelClient(real_client(monkeypatch, provider))
+    registry = _build_command_registry()
+    context = {"agent": SimpleNamespace(llm_client=client), "model_choice": ModelChoice(client)}
+
+    async def completions(line):
+        from prompt_toolkit.document import Document
+        from copanion.cli.completers import build_completer
+
+        completer = build_completer(registry, lambda: context)
+        return [c.text async for c in completer.get_completions_async(Document(line), None)]
+
+    return registry, context, completions
+
+
+@pytest.mark.asyncio
+async def test_cli_effort_follows_the_levels_of_the_model(monkeypatch):
+    provider = Provider()
+    provider.list_response = described_models
+    registry, context, _ = chat_commands(monkeypatch, provider)
+    choice = context["model_choice"]
+
+    text = (await registry.dispatch("/effort", context)).text
+    assert text.startswith(f"Reasoning effort: auto ({DEFAULT_MODEL})")
+    assert "● auto" in text and "max" in text and "medium" not in text
+
+    refused = await registry.dispatch("/effort medium", context)
+    assert refused.is_error and "auto, low, high, max" in refused.text and choice.run_effort() is None
+    assert not (await registry.dispatch("/effort HIGH", context)).is_error
+    assert choice.run_effort() == "high"
+
+    # Kept for a model that offers it, not sent to one that does not.
+    switched = await registry.dispatch(f"/model {OTHER_MODEL}", context)
+    assert "does not offer reasoning effort high, so it runs at auto" in switched.text
+    assert choice.run_effort() is None
+    unsupported = await registry.dispatch(f"/model {UNKNOWN_MODEL}", context)
+    assert not unsupported.is_error
+    assert "does not take a reasoning effort" in (await registry.dispatch("/effort", context)).text
+    await registry.dispatch(f"/model {DEFAULT_MODEL}", context)
+    assert choice.run_effort() == "high"
+    await registry.dispatch("/effort auto", context)
+    assert choice.run_effort() is None
+
+
 # ── Model catalogue (GET /api/models payload) ───────────────────────────
 
 LISTED = [
