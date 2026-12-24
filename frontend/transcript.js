@@ -36,6 +36,55 @@
         const limit = max || 160;
         return value.length > limit ? value.slice(0, limit - 1) + '…' : value;
     }
+    // Some skills have the model write JSON between two calls, as input for
+    // its own next step. That is not something to read in the conversation, so
+    // it is listed with the calls. Not a real tool; no tool has this name.
+    const HANDOFF = '(handoff)';
+    const JSON_START = /(^|\n)[ \t]*(?:```[\w-]*[ \t]*\n\s*)?(?=\{\s*"[^"\n]+"\s*:|\[\s*[{["])/g;
+    const INLINE_JSON_MAX = 160;
+
+    // Where the JSON that starts at `from` ends: the end of the text when it
+    // is cut off, as in a saved note.
+    function jsonEnd(text, from) {
+        let depth = 0;
+        let quoted = false;
+        for (let i = from; i < text.length; i++) {
+            const char = text[i];
+            if (quoted) {
+                if (char === '\\') i += 1;
+                else if (char === '"') quoted = false;
+            } else if (char === '"') quoted = true;
+            else if (char === '{' || char === '[') depth += 1;
+            else if (char === '}' || char === ']') { depth -= 1; if (!depth) return i + 1; }
+        }
+        return text.length;
+    }
+
+    // A note in parts, in order: {text} to read and {data} to fold away.
+    // A short JSON example stays with the words around it.
+    function noteParts(text) {
+        const parts = [];
+        let done = 0;
+        const addText = value => { if (value.trim()) parts.push({text: value.trim()}); };
+        JSON_START.lastIndex = 0;
+        for (let match; (match = JSON_START.exec(text));) {
+            const from = match.index + match[0].length;
+            let end = jsonEnd(text, from);
+            const data = text.slice(from, end);
+            if (match[0].includes('```')) {
+                const fence = /^\s*```/.exec(text.slice(end));
+                if (fence) end += fence[0].length;
+            }
+            JSON_START.lastIndex = Math.max(end, from + 1);
+            const alone = !(text.slice(0, match.index) + text.slice(end)).trim();
+            if (data.length <= INLINE_JSON_MAX && !alone) continue;
+            addText(text.slice(done, match.index));
+            parts.push({data});
+            done = end;
+        }
+        addText(text.slice(done));
+        return parts;
+    }
     function capitalize(text) {
         return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
     }
@@ -173,6 +222,7 @@
         response_to_human: ['message', 'Sent you an update', 'Sending you an update', none],
         publish_progress_card: ['message', 'Published a progress report', 'Publishing a progress report', none],
         report_progress: ['message', 'Reported progress', 'Reporting progress', none],
+        [HANDOFF]: ['handoff', 'Prepared', 'Preparing', () => 'data for the next step'],
         render_html_widget: ['message', 'Showed a form', 'Showing a form', i => first(i, ['title'])],
         remember_about_user: ['memory', 'Saved a note about you', 'Saving a note', none],
         save_user_preference: ['memory', 'Saved a preference', 'Saving a preference', i => first(i, ['key', 'name'])],
@@ -211,6 +261,7 @@
         memory: ['updated its memory', () => 'updated its memory', 'updating its memory'],
         workspace: ['set up the workspace', () => 'set up the workspace', 'setting up the workspace'],
         artifact: ['checked the artifacts', () => 'checked the artifacts', 'checking the artifacts'],
+        handoff: ['prepared data for the next step', () => 'prepared data for the next step', 'preparing data for the next step'],
         other: ['used a tool', n => `used ${n} tools`, 'using a tool'],
     };
     const DISTINCT_TARGETS = new Set(['read', 'write', 'delete']);
@@ -495,9 +546,15 @@
         }
 
         pushNote(value) {
-            const entry = {t: 'note', text: clip(value, KEEP.note)};
-            this.entries.push(entry);
-            this.renderNote(entry);
+            for (const part of noteParts(clip(value, KEEP.note))) {
+                const entry = part.text ? {t: 'note', text: part.text} : {
+                    t: 'tool', id: null, name: HANDOFF, input: {}, status: 'ok',
+                    output: clip(part.data, KEEP.output), stdout: '',
+                };
+                this.entries.push(entry);
+                if (part.text) this.renderNote(entry);
+                else this.renderTool(entry);
+            }
         }
 
         renderNote(entry) {
@@ -784,9 +841,7 @@
         for (const saved of Array.isArray(entries) ? entries : []) {
             if (!saved || typeof saved !== 'object') continue;
             if (saved.t === 'note' && saved.text) {
-                const entry = {t: 'note', text: String(saved.text)};
-                turn.entries.push(entry);
-                turn.renderNote(entry);
+                turn.pushNote(String(saved.text));
             } else if (saved.t === 'status' && saved.text) {
                 const entry = {t: 'status', text: String(saved.text), tone: saved.tone === 'error' ? 'error' : ''};
                 turn.entries.push(entry);
