@@ -4,6 +4,8 @@ question, an update arrives before its call has returned."""
 
 from __future__ import annotations
 
+import json
+
 from playwright.sync_api import sync_playwright
 
 from tests.test_webui_run_states import _open, _serve
@@ -258,6 +260,63 @@ def test_answer_to_a_question_asked_before_a_reload_is_not_listed_again():
                 [["ok", "Asked you a question", ""]],
                 [["ok", "Ran", "echo green"]],
             ]
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+_LOG = """() => [...document.querySelectorAll('.streaming .turn-log-body > *')].map(el =>
+    el.classList.contains('tl-note') ? 'note: ' + el.innerText.trim()
+        : 'calls: ' + el.querySelector('.tl-summary').textContent)"""
+
+
+def test_data_the_model_writes_for_its_own_next_step_is_folded_away():
+    handoff = json.dumps({
+        "handoff_type": "core_handoff", "decision": "route_to_planner",
+        "state": {"text": 'a } brace and a " quote', "items": [1, 2, 3], "note": "x" * 200},
+    }, indent=2)
+    server, thread = _serve()
+    try:
+        with sync_playwright() as playwright:
+            browser, page = _open(playwright, server)
+            _begin(page, "Research this")
+
+            def note(text):
+                _feed(page, {"type": "thinking", "content": text, "has_tool_calls": True})
+
+            note("I'll check the hardware first.")
+            _feed(page, _start("read_file", "c1", path="/w/a.md"), _result("read_file", "c1", "ok"))
+            note(handoff)
+            _feed(page, _start("activate_skill", "c2", skill_name="scope"),
+                  _result("activate_skill", "c2", "ok"))
+            note(f"Before.\n\n```json\n{handoff}\n```\n\nAfter.")
+            # A short example belongs to what is said about it.
+            note('Set it like this:\n\n```json\n{"theme": "dark"}\n```')
+            # Not JSON: a list and a link.
+            note("[Report](report.md) is ready.\n\n[ ] one open point")
+            expected = [
+                "note: I'll check the hardware first.",
+                "calls: Read a file, prepared data for the next step, loaded a skill",
+                "note: Before.", "calls: Prepared data for the next step", "note: After.",
+            ]
+            log = page.evaluate(_LOG)
+            assert log[:5] == expected
+            assert "dark" in log[5] and "one open point" in log[6] and len(log) == 7
+
+            # The data is there for whoever opens the row.
+            page.locator(".streaming .tl-group-head").nth(1).click()
+            assert "route_to_planner" in page.locator(".streaming .tl-group").nth(1).inner_text()
+
+            # A note saved before this, cut short, is folded as well.
+            page.evaluate("""text => {
+                const el = document.createElement('div');
+                el.className = 'message assistant streaming saved';
+                document.getElementById('messagesContainer').replaceChildren(el);
+                Transcript.restore(el, {startedAt: Date.now(), entries: [{t: 'note', text}]});
+            }""", handoff[:150] + "\n… 3000 more characters")
+            assert page.evaluate(_LOG) == ["calls: Prepared data for the next step"]
             browser.close()
     finally:
         server.shutdown()

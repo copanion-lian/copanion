@@ -110,6 +110,9 @@ class PlainRenderer:
     def render_slash_result(self, text: str, is_error: bool = False) -> None:
         print(sanitize_cli_text(text))
 
+    def render_question(self, question: str) -> None:
+        print(f"\nCopanion needs your answer:\n{sanitize_cli_text(question)}\n")
+
     def render_history_message(self, role: str, content: str) -> None:
         print(f"\n[{role}] {sanitize_cli_text(content)}")
 

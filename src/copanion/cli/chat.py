@@ -23,6 +23,7 @@ from copanion.cli.input_handler import InputHandler
 from copanion.cli.model_choice import ModelChoice
 from copanion.cli.rendering import RendererProtocol, auto_select_renderer
 from copanion.cli.turn_executor import execute_turn
+from copanion.tools.human_ai_coo.ask_human import ask_human_input_fn_var
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -134,6 +135,10 @@ class ChatREPL:
         self._retry_input: str | None = None
         self._active_turn_task: asyncio.Task | None = None
         self._prompt_task: asyncio.Task | None = None
+        # The ask_human question the next line typed answers, and the lock
+        # that keeps a second one (from a subagent) waiting for its turn.
+        self._question: asyncio.Future[str] | None = None
+        self._question_lock = asyncio.Lock()
 
     def _supports_live_steer_prompt(self) -> bool:
         """Return whether this terminal can accept steering mid-turn."""
@@ -497,6 +502,20 @@ class ChatREPL:
                 raise result
             return result
 
+    async def _ask_human(self, question: str) -> str:
+        """Show the agent's question and return the next line typed.
+
+        The prompt stays open while a turn runs, so a second reader on stdin
+        would lose the answer to it.
+        """
+        async with self._question_lock:
+            self._question = asyncio.get_running_loop().create_future()
+            try:
+                self.renderer.render_question(question)
+                return await self._question
+            finally:
+                self._question = None
+
     async def _live_steer_prompt_loop(self, done: asyncio.Event) -> None:
         """Accept live steering input while a turn is running.
 
@@ -533,6 +552,10 @@ class ChatREPL:
                     "  ⚠ Stop requested from live steer prompt."
                 )
                 continue
+            if self._question is not None and not self._question.done():
+                self._question.set_result(text)
+                self.renderer.render_slash_result("  ↪ Answer sent.")
+                continue
             try:
                 self.agent.steer(text, source="cli")
                 self.renderer.render_slash_result("  ↪ Steer queued.")
@@ -562,6 +585,7 @@ class ChatREPL:
         cancelled = False
         steer_done = asyncio.Event()
         steer_task: asyncio.Task | None = None
+        ask_token = None
         self._active_turn_task = asyncio.current_task()
 
         # Install Ctrl-C handler for this turn.
@@ -590,6 +614,7 @@ class ChatREPL:
         try:
             signal.signal(signal.SIGINT, _cancel_handler)
             if self._supports_live_steer_prompt():
+                ask_token = ask_human_input_fn_var.set(self._ask_human)
                 steer_task = asyncio.create_task(
                     self._live_steer_prompt_loop(steer_done)
                 )
@@ -669,6 +694,8 @@ class ChatREPL:
                 self.renderer.render_error(e)
                 logger.error(f"Turn error: {e}", exc_info=True)
         finally:
+            if ask_token is not None:
+                ask_human_input_fn_var.reset(ask_token)
             steer_done.set()
             if steer_task is not None:
                 steer_task.cancel()
