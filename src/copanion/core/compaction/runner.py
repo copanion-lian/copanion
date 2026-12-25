@@ -36,6 +36,7 @@ from copanion.core.compaction.poll_collapse import apply_poll_collapse
 from copanion.core.budget import cost_of_usage
 from copanion.core.fragments import is_real_user_turn
 from copanion.core.multimodal import content_text
+from copanion.llm.model_selection import current_compact_at
 from copanion.utils.config import get_settings
 
 
@@ -73,6 +74,66 @@ class CompactionReport:
         )
 
 
+def context_window(agent: "Agent") -> int:
+    """The context window in tokens that the thresholds are taken from."""
+    # Prefer the *resolved* context window from the LLM client. The raw
+    # ``llm_max_context_tokens`` setting may be 0, which is the
+    # auto-resolve sentinel honored by ``bootstrap._resolve_token_limits``
+    # — without this preference, every threshold collapses to 0 and
+    # compaction fires on every turn.
+    client_max = int(
+        getattr(getattr(agent, "llm_client", None), "max_context_tokens", 0) or 0
+    )
+    settings_max = int(getattr(get_settings(), "llm_max_context_tokens", 0) or 0)
+    return client_max or settings_max or 128_000
+
+
+def highest_compaction_point(max_ctx: int) -> int:
+    """The latest compaction may start in a window of this size."""
+    return int(max_ctx * float(getattr(get_settings(), "agent_compaction_entry_ratio", 0.85)))
+
+
+def picked_compaction_point(max_ctx: int) -> Optional[int]:
+    """The point picked for this run; one the window has no room for is not used."""
+    picked = current_compact_at()
+    return picked if picked and picked <= highest_compaction_point(max_ctx) else None
+
+
+def _entry_threshold(max_ctx: int) -> int:
+    settings = get_settings()
+    entry_tokens = int(
+        getattr(settings, "agent_compaction_entry_tokens", 320_000) or 0
+    )
+    threshold = highest_compaction_point(max_ctx)
+    return min(threshold, entry_tokens) if entry_tokens > 0 else threshold
+
+
+def compaction_point(agent: "Agent", *, picked: bool = True) -> Optional[int]:
+    """Tokens at which :func:`apply_compaction` starts, ``None`` when it is off.
+
+    ``picked=False`` leaves out what was picked for this run.
+    """
+    settings = get_settings()
+    if not getattr(settings, "agent_compaction_enabled", True):
+        return None
+    max_ctx = context_window(agent)
+    choice = picked_compaction_point(max_ctx) if picked else None
+    if choice:
+        return choice
+    threshold = _entry_threshold(max_ctx)
+    # A priced model also compacts once sending the context again costs this much.
+    max_cost = float(
+        getattr(settings, "agent_compaction_max_replay_cost_usd", 0.35) or 0.0
+    )
+    model = str(getattr(getattr(agent, "llm_client", None), "model", "") or "")
+    million = cost_of_usage(
+        {"input_tokens": 1_000_000, "output_tokens": 0}, model=model
+    )
+    if max_cost > 0 and million > 0:
+        threshold = min(threshold, int(max_cost / million * 1_000_000))
+    return threshold
+
+
 async def apply_compaction(
     agent: "Agent",
     *,
@@ -88,20 +149,7 @@ async def apply_compaction(
     if not getattr(settings, "agent_compaction_enabled", True):
         return CompactionReport()
 
-    # Prefer the *resolved* context window from the LLM client. The raw
-    # ``llm_max_context_tokens`` setting may be 0, which is the
-    # auto-resolve sentinel honored by ``bootstrap._resolve_token_limits``
-    # — without this preference, every threshold collapses to 0 and
-    # compaction fires on every turn.
-    client_max = int(
-        getattr(getattr(agent, "llm_client", None), "max_context_tokens", 0) or 0
-    )
-    settings_max = int(getattr(settings, "llm_max_context_tokens", 0) or 0)
-    max_ctx = client_max or settings_max or 128_000
-    entry_ratio = float(getattr(settings, "agent_compaction_entry_ratio", 0.85))
-    entry_tokens = int(
-        getattr(settings, "agent_compaction_entry_tokens", 320_000) or 0
-    )
+    max_ctx = context_window(agent)
     max_replay_cost = float(
         getattr(settings, "agent_compaction_max_replay_cost_usd", 0.35) or 0.0
     )
@@ -119,14 +167,18 @@ async def apply_compaction(
     emergency_headroom = int(getattr(settings, "agent_compaction_emergency_headroom", 13_000))
     emergency_keep_tail = int(getattr(settings, "agent_compaction_emergency_keep_tail", 2))
 
-    entry_candidates = [int(max_ctx * entry_ratio)]
-    if entry_tokens > 0:
-        entry_candidates.append(entry_tokens)
-    entry_threshold = min(entry_candidates)
+    entry_threshold = _entry_threshold(max_ctx)
+    picked = picked_compaction_point(max_ctx)
     exit_candidates = [int(max_ctx * exit_ratio)]
     if exit_tokens > 0:
         exit_candidates.append(exit_tokens)
     exit_threshold = min(exit_candidates)
+    if picked:
+        # The user's choice stands in for the configured size and cost limits.
+        # It leaves the same room before the next pass as the default ratios do.
+        entry_threshold = picked
+        exit_threshold = int(picked * exit_ratio * max_ctx / highest_compaction_point(max_ctx))
+        max_replay_cost = 0.0
     emergency_threshold = max(1, max_ctx - emergency_headroom)
 
     report = CompactionReport()

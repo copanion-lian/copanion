@@ -634,6 +634,7 @@ class ChatREPL:
                 user_input,
                 self._cancel_event,
                 reasoning_effort=self.model_choice.run_effort() if self.model_choice else None,
+                context_settings=self.model_choice.run_context() if self.model_choice else None,
             ):
                 etype = event.get("type", "")
 

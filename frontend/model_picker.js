@@ -154,7 +154,7 @@
         };
         const model = build('model', 'Model for your next message');
         const effort = build('effort', 'Reasoning effort for your next message');
-        const anchor = document.getElementById('actionBtn');
+        const anchor = document.getElementById('contextBtn') || document.getElementById('actionBtn');
         host.insertBefore(model.wrap, anchor && anchor.parentNode === host ? anchor : host.firstChild);
         host.insertBefore(effort.wrap, anchor && anchor.parentNode === host ? anchor : null);
         document.addEventListener('pointerdown', event => {
@@ -689,7 +689,7 @@
         return {model, effort: named ? effortLabel(effortId) : ''};
     }
 
-    window.ModelPicker = {refresh, payload, describe};
+    window.ModelPicker = {refresh, payload, describe, current: currentModel};
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
     else mount();
