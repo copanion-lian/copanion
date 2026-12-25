@@ -692,6 +692,64 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .input-hint kbd { font-family: inherit; font-size: inherit; }
 .chat-main:has(.welcome-message) .input-hint { display: none; }
 
+/* How full the context window is (context_meter.js). Colours name the parts;
+   each theme has its own steps of them. */
+.context-panel {
+    --part-system_prompt: #257de0; --part-tools: #f47230; --part-mcp_tools: #00b894;
+    --part-skills: #f2a600; --part-memory: #ee7fac; --part-messages: #008a17;
+}
+[data-theme="dark"] .context-panel {
+    --part-system_prompt: #338ced; --part-tools: #e76624; --part-mcp_tools: #00a888;
+    --part-skills: #d28e05; --part-memory: #e24d8b; --part-messages: #0aac23;
+}
+.context-btn {
+    width: 32px; height: 32px; flex: none; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center; color: var(--text-1);
+    transition: background var(--t-fast), color var(--t-fast);
+}
+.context-btn[hidden] { display: none; }
+.context-btn:hover, .context-btn[aria-expanded="true"] { background: var(--surface-hover); color: var(--text-0); }
+.context-btn svg { width: 18px; height: 18px; }
+.context-ring { stroke: var(--bg-4); }
+.context-arc { stroke: currentColor; transition: stroke-dasharray var(--t-slow); }
+.context-btn.is-near .context-arc { stroke: var(--warning); }
+
+.context-panel {
+    position: fixed; inset: auto; margin: 0; width: min(340px, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow-y: auto;
+    padding: 16px; background: var(--surface); color: var(--text-0);
+    border: 1px solid var(--border-hover); border-radius: var(--r-lg); box-shadow: var(--shadow-lg);
+    font-size: 13.5px; outline: 0; transition: none;
+}
+.context-panel:popover-open { animation: popIn .14s ease; }
+.context-panel h2 { margin-bottom: 10px; font-size: 13.5px; font-weight: 600; }
+.context-panel p { color: var(--text-2); font-size: 12px; line-height: 1.45; }
+.context-total, .context-setting { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-variant-numeric: tabular-nums; }
+.context-total strong { font-size: 15px; font-weight: 600; }
+.context-total span { color: var(--text-1); }
+.context-bar { position: relative; height: 6px; margin: 8px 0 14px; border-radius: 3px; background: var(--bg-3); }
+.context-fill { display: flex; gap: 2px; height: 100%; min-width: 4px; border-radius: 3px; overflow: hidden; }
+.context-fill i { flex: 1 1 0; min-width: 2px; background: var(--part); }
+.context-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--text-2); box-shadow: 0 0 0 1px var(--surface); }
+.context-setting { align-items: center; min-height: 28px; }
+.context-setting select {
+    margin-right: -6px; padding: 3px 24px 3px 8px; border: 0; border-radius: 8px; appearance: none; cursor: pointer; text-align: right; text-align-last: right;
+    color: var(--text-0); font: inherit; font-variant-numeric: tabular-nums;
+    background: linear-gradient(45deg, transparent 50%, var(--text-2) 50%) right 11px center / 4px 4px no-repeat, linear-gradient(-45deg, transparent 50%, var(--text-2) 50%) right 7px center / 4px 4px no-repeat;
+}
+.context-setting select:hover { background-color: var(--surface-hover); }
+.context-setting option { background: var(--surface); color: var(--text-0); }
+.context-panel table { width: 100%; margin: 12px 0 10px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.context-panel th { padding: 4px 0; font-weight: 400; text-align: left; }
+.context-panel td { padding: 4px 0 4px 14px; text-align: right; color: var(--text-1); white-space: nowrap; }
+.context-panel td:last-child { width: 58px; color: var(--text-0); }
+.context-swatch { display: inline-block; width: 10px; height: 10px; margin-right: 10px; border-radius: 3px; background: var(--part, var(--bg-3)); }
+.context-panel [data-part="system_prompt"] { --part: var(--part-system_prompt); }
+.context-panel [data-part="tools"] { --part: var(--part-tools); }
+.context-panel [data-part="mcp_tools"] { --part: var(--part-mcp_tools); }
+.context-panel [data-part="skills"] { --part: var(--part-skills); }
+.context-panel [data-part="memory"] { --part: var(--part-memory); }
+.context-panel [data-part="messages"] { --part: var(--part-messages); }
+
 /* Model and reasoning effort */
 .picker { display: flex; min-width: 0; }
 .picker[hidden], .picker-menu[hidden] { display: none; }

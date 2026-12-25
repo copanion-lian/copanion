@@ -1,8 +1,9 @@
-"""Per-run model and reasoning-effort selection.
+"""Per-run model, reasoning-effort and context selection.
 
 One agent run can target a different model and reasoning effort than the
-server default. The choice is task-local state (a ``ContextVar``) instead of
-a field on the shared ``Agent`` or LLM client:
+server default, and set how large its context may get. The choice is
+task-local state (a ``ContextVar``) instead of a field on the shared ``Agent``
+or LLM client:
 
 - every holder of the shared model client (main loop, compaction, completion
   checks, planner, memory, tools, sub-agents) resolves the model at call time
@@ -22,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Iterator, Optional, Sequence
 
 from copanion.llm.thinking import is_provider_effort
+from copanion.utils.config import get_settings
 from copanion.utils.token_tracker import resolve_model_capabilities
 
 
@@ -41,6 +43,11 @@ PROVIDER_EFFORT_ORDER: tuple[str, ...] = (
 # ``bootstrap._resolve_token_limits`` uses for the configured model.
 DEFAULT_MAX_CONTEXT_TOKENS = 128_000
 DEFAULT_MAX_OUTPUT_TOKENS = 4_096
+
+# What a run may ask for. Below the least, the prompt, the tools and a skill
+# would take up most of the context, and it would be summarized at every step.
+CONTEXT_WINDOW_RANGE = (32_000, 10_000_000)
+COMPACT_AT_RANGE = (80_000, 10_000_000)
 
 _EFFORT_ALIASES = {
     "": "disabled",
@@ -100,13 +107,19 @@ def match_reasoning_effort(value: Any, offered: Sequence[str]) -> Optional[str]:
 
 @dataclass(frozen=True)
 class ModelSelection:
-    """Model / reasoning effort for one run; ``None`` keeps the default."""
+    """Model, effort and context for one run; ``None`` keeps the default."""
 
     model: Optional[str] = None
     reasoning_effort: Optional[str] = None
+    # Size of the window, for a model whose size is not known.
+    context_window: Optional[int] = None
+    # Tokens at which older messages are summarized.
+    compact_at: Optional[int] = None
 
     def __bool__(self) -> bool:
-        return bool(self.model or self.reasoning_effort)
+        return bool(
+            self.model or self.reasoning_effort or self.context_window or self.compact_at
+        )
 
 
 _CURRENT_SELECTION: ContextVar[Optional[ModelSelection]] = ContextVar(
@@ -144,6 +157,36 @@ def current_model_override() -> Optional[str]:
 def current_reasoning_effort_override() -> Optional[str]:
     selection = _CURRENT_SELECTION.get()
     return (selection.reasoning_effort or None) if selection is not None else None
+
+
+def current_compact_at() -> Optional[int]:
+    selection = _CURRENT_SELECTION.get()
+    return (selection.compact_at or None) if selection is not None else None
+
+
+def current_context_window(model: str) -> Optional[int]:
+    """The window picked for this run, unless the size of ``model`` is known."""
+    selection = _CURRENT_SELECTION.get()
+    picked = (selection.context_window or None) if selection is not None else None
+    return picked if picked and not context_window_known(model) else None
+
+
+def context_window_known(model: str) -> bool:
+    """Whether the configuration or the bundled table gives the window's size."""
+    configured = int(getattr(get_settings(), "llm_max_context_tokens", 0) or 0)
+    return known_token_limits(model, configured)[0] is not None
+
+
+def token_setting(name: str, value: Any, allowed: tuple[int, int]) -> Optional[int]:
+    """Check a requested token count; ``None`` keeps the default."""
+    if value is None:
+        return None
+    least, most = allowed
+    if isinstance(value, bool) or not isinstance(value, int) or not least <= value <= most:
+        raise ValueError(
+            f"Invalid {name}: expected a number of tokens from {least:,} to {most:,}"
+        )
+    return value
 
 
 def known_token_limits(

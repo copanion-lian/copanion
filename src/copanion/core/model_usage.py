@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Iterator, Mapping, Optional
 
-from copanion.llm.model_selection import current_model_override
+from copanion.llm.model_selection import current_context_window, current_model_override
 
 
 UsageAccountant = Callable[[Optional[Mapping[str, Any]]], None]
@@ -76,6 +76,13 @@ class AccountedModelClient:
                 return delegate
             view = self._model_views[model] = for_model(model)
         return view
+
+    @property
+    def max_context_tokens(self) -> int:
+        """The window of the active model, as this run sees it."""
+        delegate = self._active_delegate()
+        picked = current_context_window(str(getattr(delegate, "model", "") or ""))
+        return picked or delegate.max_context_tokens
 
     def use_model(self, model: str) -> bool:
         """Make ``model`` the default for every holder of this client.

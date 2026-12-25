@@ -156,6 +156,8 @@ class Context:
         self._pending_tool_call_ids: set = set()
         self._deferred_messages: List[Message] = []
         self.server_token_observation: Optional[ServerTokenObservation] = None
+        # What filled the window at the last model call (core/context_usage.py).
+        self.usage: Optional[Dict[str, Any]] = None
         self._checkpoint_callback: Optional[Callable[[], None]] = None
         self.snapshot_restored = False
 
@@ -186,6 +188,7 @@ class Context:
                 {"input_tokens": observation.input_tokens, "local_tokens": observation.local_tokens}
                 if observation else None
             ),
+            "usage": self.usage,
         }
 
     @classmethod
@@ -221,6 +224,8 @@ class Context:
         observation = data.get("server_token_observation")
         if observation is not None:
             context.server_token_observation = ServerTokenObservation(**observation)
+        usage = data.get("usage")
+        context.usage = usage if isinstance(usage, dict) else None
 
         # Complete interrupted assistant/tool exchanges without replaying any
         # side effect. Keep results already received and fill only missing IDs.
@@ -448,6 +453,7 @@ class Context:
         self.action_history = []
         self.interaction_history = []
         self.server_token_observation = None
+        self.usage = None
         self._pending_tool_call_ids.clear()
         self._deferred_messages.clear()
         self.checkpoint()

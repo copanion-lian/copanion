@@ -600,6 +600,7 @@ function saveCurrentConversation() {
         // Keep the session that owns this conversation's uploads and workspace.
         sessionId: state.sessionId,
         workspacePath: state.canvasWorkspacePath || '',
+        contextUsage: window.ContextMeter?.current() || undefined,
         // Work log of the turn that is still running, so a refresh mid-task
         // can rebuild it (the server only replays events it has not sent yet).
         liveTurn: liveTurnSnapshot() || undefined,
@@ -666,6 +667,7 @@ function loadConversation(conversationId, options = {}) {
     state.seen = cursorFrom(state.sessionId, conversation.seen);
     _savedSeen = conversation.seen ? {...state.seen} : null;
     state.viewingHistory = true;
+    window.ContextMeter?.show(conversation.contextUsage);
     loadUploadedFiles();  // Load files for this session
 
     // Tell the server we are now watching this session. If the loaded
@@ -2594,6 +2596,7 @@ function handleWebSocketMessage(data) {
     }
 
     window.Activity?.onEvent(data);
+    window.ContextMeter?.onEvent(data);
 
     // Note the highest seq applied to this thread so a future re-subscribe
     // (tab switch, refresh) tells the server not to replay events it already
@@ -3479,10 +3482,13 @@ function createMessageElement(role, content, isStreaming = false, timestamp = nu
     return messageDiv;
 }
 
-// Model and reasoning effort picked in the composer. Empty when the user
-// has not picked any: the server then uses its defaults.
+// Model, reasoning effort and context limits picked in the composer. Empty
+// when the user has not picked any: the server then uses its defaults.
 function modelSelection() {
-    return window.ModelPicker ? window.ModelPicker.payload() : {};
+    return {
+        ...window.ModelPicker?.payload(),
+        ...window.ContextMeter?.payload(window.ModelPicker?.current()),
+    };
 }
 
 // Name the model that wrote a reply, next to its time.
@@ -5203,6 +5209,7 @@ function clearConversation() {
     state.sessionId = generateSessionId();
     rememberSessionId(state.sessionId);
     console.log('New conversation session ID:', state.sessionId);
+    window.ContextMeter?.show(null);
     // Detach from any previous session subscription on the server so its
     // in-flight events stop streaming into this fresh conversation.
     sendSubscribe();

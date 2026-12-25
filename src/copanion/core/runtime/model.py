@@ -261,6 +261,12 @@ class AgentBackboneModelRuntime:
             response=response,
             local_token_estimate=local_token_estimate,
         )
+        self._report_context_usage(
+            response=response,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=tools_list,
+        )
         self._observe_cache_fingerprint(
             response=response,
             fingerprint=fingerprint,
@@ -296,6 +302,53 @@ class AgentBackboneModelRuntime:
             logger.exception("context_usage: failed to estimate provider input")
             return None
 
+    @staticmethod
+    def _input_tokens(response: Dict[str, Any]) -> int:
+        """Input tokens the provider reported for a call, 0 when it did not."""
+        usage = response.get("usage") or {}
+        for field in ("input_tokens", "prompt_tokens"):
+            value = usage.get(field)
+            if isinstance(value, bool):
+                continue
+            try:
+                candidate = int(value or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if candidate > 0:
+                return candidate
+        return 0
+
+    def _report_context_usage(
+        self,
+        *,
+        response: Dict[str, Any],
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+    ) -> None:
+        """Keep what fills the context window and tell the interface about it."""
+        try:
+            input_tokens = self._input_tokens(response)
+            if input_tokens <= 0:
+                return
+            from copanion.core.context_usage import measure_context
+
+            usage = measure_context(
+                self.agent,
+                system_prompt=system_prompt,
+                messages=messages,
+                tools=tools,
+                input_tokens=input_tokens,
+            )
+            self.agent.context.usage = usage
+            execution = getattr(self.agent, "_exec_ctx", None)
+            emit = getattr(execution, "on_tool_event", None)
+            # A subagent has a context of its own, not the one on screen.
+            if emit is not None and getattr(execution, "subagent_depth", 0) == 0:
+                emit({"type": "context_usage", **usage})
+        except Exception:
+            logger.exception("context_usage: failed to report the parts")
+
     def _observe_context_usage(
         self,
         *,
@@ -306,19 +359,7 @@ class AgentBackboneModelRuntime:
         if local_token_estimate is None:
             return
         try:
-            usage = response.get("usage") or {}
-            input_tokens = 0
-            for field in ("input_tokens", "prompt_tokens"):
-                value = usage.get(field)
-                if isinstance(value, bool):
-                    continue
-                try:
-                    candidate = int(value or 0)
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if candidate > 0:
-                    input_tokens = candidate
-                    break
+            input_tokens = self._input_tokens(response)
             if input_tokens <= 0:
                 return
 

@@ -5377,6 +5377,8 @@ Use the FULL PATH shown above when calling read_file."""
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        context_window: Optional[int] = None,
+        compact_at: Optional[int] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Run agent on a task with streaming output.
 
@@ -5387,6 +5389,10 @@ Use the FULL PATH shown above when calling read_file."""
             model: Model for this run only; ``None`` keeps the default.
             reasoning_effort: Reasoning effort for this run only; ``None``
                 keeps the configured default.
+            context_window: Size of the context window for this run, used only
+                when the size of its model is not known.
+            compact_at: Tokens at which this run summarizes older messages;
+                ``None`` keeps the configured limits.
 
         Yields:
             Events during execution:
@@ -5413,6 +5419,8 @@ Use the FULL PATH shown above when calling read_file."""
             on_tool_event=on_tool_event,
             model=model,
             reasoning_effort=reasoning_effort,
+            context_window=context_window,
+            compact_at=compact_at,
         ):
             yield event
 
@@ -5427,10 +5435,14 @@ Use the FULL PATH shown above when calling read_file."""
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        context_window: Optional[int] = None,
+        compact_at: Optional[int] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         selection = ModelSelection(
             model=model or None,
             reasoning_effort=reasoning_effort or None,
+            context_window=context_window or None,
+            compact_at=compact_at or None,
         )
         async with self._run_scope() as started:
             if started is False:

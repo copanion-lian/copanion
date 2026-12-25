@@ -101,21 +101,20 @@ def test_what_belongs_to_the_conversation_left_stays_there():
         with sync_playwright() as playwright:
             browser, page, errors = _open(playwright, server)
             _answer(page, [])
-            page.locator("#toggleActivityBtn").click()
-            listed = page.locator("#activityList")
+            plan = "state.currentPlan && state.currentPlan.steps[0].description"
 
             # The late answer to a subscription, with that run's plan.
             subscribed = """session => handleWebSocketMessage({type: 'subscribed', session_id: session, active: true,
                 replay_count: 0, status_snapshot: {plan: {steps: [{description: 'Count the rows', status: 'running'}]}}})"""
             page.evaluate(subscribed, "another-session")
             assert page.evaluate("state.isStreaming") is False
-            expect(listed).not_to_contain_text("Count the rows")
+            assert page.evaluate(plan) is None
             page.evaluate(subscribed, "files-panel-session")
-            expect(listed).to_contain_text("Count the rows")
+            assert page.evaluate(plan) == "Count the rows"
 
             # A run started from another tab begins without the old plan.
             page.evaluate("followRunStartedElsewhere()")
-            expect(listed).not_to_contain_text("Count the rows")
+            assert page.evaluate(plan) is None
 
             # A message that waits for the connection is not sent elsewhere.
             page.evaluate("""() => {

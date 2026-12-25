@@ -36,6 +36,11 @@ from copanion.tools.iai_widget import validate_widget_return, widget_input_fn_va
 from copanion.research.live_viewer import public_base as research_viewer_base
 from copanion.contracts.events import workflow_shape_signature
 from copanion.llm.model_catalog import ModelCatalog, ModelSelectionError
+from copanion.llm.model_selection import (
+    COMPACT_AT_RANGE,
+    CONTEXT_WINDOW_RANGE,
+    token_setting,
+)
 from copanion.utils.config import get_settings
 from copanion.utils.atomic import atomic_write_text
 from copanion.utils.downloads import download_url_for_path
@@ -2634,6 +2639,7 @@ def create_app(
             task_content: str,
             images=None,
             run_choice=None,
+            context_choice=None,
         ):
             """Run the agent task and broadcast each event through the session.
 
@@ -2645,7 +2651,7 @@ def create_app(
             ``images`` carries optional native image attachments for the user
             turn (paths / URLs / objects), forwarded to the model backbone.
             ``run_choice`` carries the model / reasoning effort selected for
-            this run only.
+            this run only, ``context_choice`` its context settings.
             """
             side_channel = None
             terminal_cleanup = None
@@ -2715,6 +2721,9 @@ def create_app(
                     selection_kwargs["model"] = run_choice.model
                 if run_choice is not None and run_choice.reasoning_effort:
                     selection_kwargs["reasoning_effort"] = run_choice.reasoning_effort
+                selection_kwargs.update(
+                    {name: value for name, value in (context_choice or {}).items() if value}
+                )
 
                 async for event in agent.run_stream(
                     task_content,
@@ -3364,7 +3373,15 @@ def create_app(
                     run_choice = await _model_catalog().resolve(
                         data.get("model"), data.get("reasoning_effort")
                     )
-                except ModelSelectionError as e:
+                    context_choice = {
+                        "context_window": token_setting(
+                            "context_window", data.get("context_window"), CONTEXT_WINDOW_RANGE
+                        ),
+                        "compact_at": token_setting(
+                            "compact_at", data.get("compact_at"), COMPACT_AT_RANGE
+                        ),
+                    }
+                except (ModelSelectionError, ValueError) as e:
                     await sender.send_json({
                         "type": "error",
                         "message": str(e),
@@ -3453,7 +3470,9 @@ def create_app(
                     widget_token = widget_input_fn_var.set(sess.request_widget)
                     try:
                         sess.task = asyncio.create_task(
-                            run_agent_task(sess, task, task_images, run_choice)
+                            run_agent_task(
+                                sess, task, task_images, run_choice, context_choice
+                            )
                         )
                     finally:
                         widget_input_fn_var.reset(widget_token)

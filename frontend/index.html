@@ -19,7 +19,7 @@
     </script>
     <link rel="icon" type="image/png" href="/chat-static/assets/logo-black.png">
     <link rel="preload" href="/chat-static/vendor/fonts/InstrumentSans-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/chat-static/styles.css?v=20261224a">
+    <link rel="stylesheet" href="/chat-static/styles.css?v=20261225b">
 </head>
 <body>
     <div class="chat-container">
@@ -60,9 +60,6 @@
                     <button class="footer-btn" onclick="openTokenUsage()" title="Token usage" aria-label="Token usage" id="tokenUsageBtn">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
                     </button>
-                    <a class="footer-btn" href="/docs" target="_blank" rel="noopener" title="API docs" aria-label="API docs">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5V5a2 2 0 0 1 2-2h14v16H6.5A2.5 2.5 0 0 0 4 21.5v0A2.5 2.5 0 0 0 6.5 24"/><path d="M8 7h8M8 11h6"/></svg>
-                    </a>
                 </div>
             </div>
         </aside>
@@ -184,6 +181,10 @@
                                 </div>
                             </div>
                             <div class="composer-right" id="composerControls">
+                                <button type="button" class="context-btn" id="contextBtn" popovertarget="contextPanel" title="Context" aria-label="Context" aria-haspopup="dialog" aria-expanded="false" hidden>
+                                    <svg viewBox="0 0 20 20" fill="none" stroke-width="2.25" aria-hidden="true"><circle class="context-ring" cx="10" cy="10" r="7"/><circle class="context-arc" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 10 10)"/></svg>
+                                </button>
+                                <div class="context-panel" id="contextPanel" popover="auto" role="dialog" aria-label="Context" tabindex="-1"></div>
                                 <button class="action-btn" id="actionBtn" onclick="handleActionClick(event)" data-state="send" title="Send message" aria-label="Send message">
                                     <svg class="icon-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>
                                     <svg class="icon-stop" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
@@ -327,7 +328,8 @@
     <script src="/chat-static/preview.js?v=20261222h"></script>
     <script src="/chat-static/activity.js?v=20261224a"></script>
     <script src="/chat-static/ws_recovery.js?v=20260818b"></script>
-    <script src="/chat-static/model_picker.js?v=20261222b"></script>
-    <script src="/chat-static/app.js?v=20261224a"></script>
+    <script src="/chat-static/model_picker.js?v=20261225b"></script>
+    <script src="/chat-static/context_meter.js?v=20261225b"></script>
+    <script src="/chat-static/app.js?v=20261225b"></script>
 </body>
 </html>
