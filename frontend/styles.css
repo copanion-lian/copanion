@@ -229,15 +229,28 @@ a { color: inherit; }
 .history-item.active { background: var(--bg-3); color: var(--text-0); }
 .history-item-icon { display: none; }
 .history-item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.history-item-delete {
+.history-item-more {
     flex: none; width: 24px; height: 24px; border-radius: 6px;
     display: flex; align-items: center; justify-content: center;
     color: var(--text-2); opacity: 0;
     transition: opacity var(--t-fast), background var(--t-fast), color var(--t-fast);
 }
-.history-item-delete svg { width: 14px; height: 14px; }
-.history-item:hover .history-item-delete, .history-item-delete:focus-visible { opacity: 1; }
-.history-item-delete:hover { background: var(--error-muted); color: var(--error); }
+.history-item-more svg { width: 15px; height: 15px; }
+.history-item:hover .history-item-more, .history-item-more:focus-visible { opacity: 1; }
+@media (hover: none) { .history-item-more { opacity: 1; } }
+.history-item-more:hover { background: var(--surface-hover); color: var(--text-0); }
+.history-item-input {
+    flex: 1; min-width: 0; height: 24px; margin: -2px 0; padding: 0 6px;
+    border: 1px solid var(--border-focus); border-radius: 6px; background: var(--surface);
+    color: var(--text-0); font: inherit;
+}
+.history-menu {
+    position: fixed; inset: auto; margin: 0; min-width: 132px; padding: 4px;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow-lg);
+}
+.history-menu button { display: block; width: 100%; padding: 6px 10px; border-radius: 6px; text-align: left; color: var(--text-0); font-size: 13.5px; }
+.history-menu button:hover, .history-menu button:focus-visible { background: var(--surface-hover); }
+.history-menu [data-action="delete"] { color: var(--error); }
 
 .sidebar-footer {
     padding: 8px 8px 10px 16px;
@@ -401,6 +414,19 @@ a { color: inherit; }
 }
 .message.user .message-meta { margin-top: 3px; min-height: 18px; opacity: 0; transition: opacity var(--t-base); }
 .message.user:hover .message-meta, .message.user:focus-within .message-meta { opacity: 1; }
+
+.message.user.editing > .message-content, .message.user.editing > .message-meta { display: none; }
+.message-editor { width: min(100%, 620px); padding: 12px 12px 10px 15px; border: 1px solid var(--border-focus); border-radius: 18px; background: var(--surface); }
+.message-editor textarea {
+    display: block; width: 100%; max-height: 40vh; padding: 0; border: 0; outline: 0; resize: none; overflow-y: auto;
+    background: none; color: var(--text-0); font: inherit; font-size: 15px; line-height: 1.65;
+}
+.message-editor-bar { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.message-editor-bar span { flex: 1 1 200px; color: var(--text-2); font-size: 12.5px; }
+.message-editor-bar button { height: 30px; padding: 0 13px; border-radius: 15px; font-size: 13px; color: var(--text-1); }
+.message-editor-bar button:hover { background: var(--surface-hover); color: var(--text-0); }
+.message-editor-bar button[type="submit"] { background: var(--text-0); color: var(--bg-0); }
+.message-editor-bar button:disabled { opacity: .5; }
 
 .message-content { font-size: 15px; line-height: 1.65; color: var(--text-0); overflow-wrap: anywhere; }
 .message-content:empty { display: none; }

@@ -387,7 +387,8 @@ def test_unsaved_edits_are_asked_about_before_the_conversation_or_the_page_goes(
             answer["accept"] = False
             _edit(page, "notes.txt", "GONE ")
             assert page.evaluate("state.editorDirty") is True
-            page.locator("#historyList .history-item.active .history-item-delete").click()
+            page.locator("#historyList .history-item.active .history-item-more").click()
+            page.locator('#historyMenu [data-action="delete"]').click()
             page.locator('#deleteSessionDialog [data-action="delete"]').click()
             page.wait_for_selector("#messagesContainer .welcome-message")
             assert ("delete", "session-conv_b") in server.requests

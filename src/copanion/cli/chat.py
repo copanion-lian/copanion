@@ -95,7 +95,7 @@ def _build_command_registry() -> SlashCommandRegistry:
         ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
         McpCommand,
     )
-    from copanion.cli.commands.edit_cmds import RetryCommand, CopyCommand
+    from copanion.cli.commands.edit_cmds import RetryCommand, RewindCommand, CopyCommand
     from copanion.cli.commands.file_cmds import OpenCommand, RevealCommand
 
     registry = SlashCommandRegistry()
@@ -106,7 +106,7 @@ def _build_command_registry() -> SlashCommandRegistry:
         ContextCommand, EnvCommand, VersionCommand,
         ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
         McpCommand,
-        RetryCommand, CopyCommand,
+        RetryCommand, RewindCommand, CopyCommand,
         OpenCommand, RevealCommand,
     ]:
         registry.register(cmd_cls())
@@ -133,6 +133,8 @@ class ChatREPL:
         self._cancel_event = asyncio.Event()
         self._last_user_input: str | None = None
         self._retry_input: str | None = None
+        # What was typed, by what was sent, where @path references differ.
+        self.typed_as: dict[str, str] = {}
         self._active_turn_task: asyncio.Task | None = None
         self._prompt_task: asyncio.Task | None = None
         # The ask_human question the next line typed answers, and the lock
@@ -572,8 +574,10 @@ class ChatREPL:
         }
         # Expand @path references before sending to the agent
         from copanion.cli.at_path import expand_at_paths
+        typed = user_input
         user_input, path_count = expand_at_paths(user_input)
         if path_count:
+            self.typed_as[user_input] = typed
             self.renderer.render_slash_result(f"  📎 Expanded {path_count} file reference(s)")
 
         self.current_turn += 1

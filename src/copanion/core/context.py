@@ -10,6 +10,12 @@ from enum import Enum
 from loguru import logger
 
 
+# Why a conversation cannot go back to a message the user picked.
+REWIND_UNAVAILABLE = (
+    "Copanion has already summarized this message, so the conversation cannot go back to it."
+)
+
+
 class MessageRole(str, Enum):
     """Message role in conversation."""
 
@@ -445,6 +451,49 @@ class Context:
             List of recent tool calls
         """
         return self.action_history[-n:]
+
+    def turns(self) -> List[Dict[str, Any]]:
+        """The messages that each started a task, oldest first.
+
+        Those already folded into a compaction summary are not among them.
+        ``id`` names the message for :meth:`rewind`.
+        """
+        from copanion.core.fragments import is_framework_context
+        from copanion.core.multimodal import content_text
+
+        return [
+            {
+                "id": message.timestamp.isoformat(),
+                "text": content_text(message.content),
+                "sent_at": message.timestamp.timestamp(),
+            }
+            for message in self.conversation_history
+            if message.role == MessageRole.USER
+            # Guidance typed while a task ran belongs to that task.
+            and message.metadata.get("source") != "live_steer"
+            and not is_framework_context(message)
+        ]
+
+    def rewind(self, turn_id: str) -> bool:
+        """Drop the message ``turn_id`` names and everything after it."""
+        if turn_id not in {turn["id"] for turn in self.turns()}:
+            return False
+        history = self.conversation_history
+        start = next(i for i, m in enumerate(history) if m.timestamp.isoformat() == turn_id)
+        since = history[start].timestamp
+        self.conversation_history = history[:start]
+        self.interaction_history = [m for m in self.interaction_history if m.timestamp < since]
+        self._full_history = [m for m in self._full_history if m.timestamp < since]
+        self.action_history = [call for call in self.action_history if call.timestamp < since]
+        self._pending_tool_call_ids.clear()
+        self._deferred_messages.clear()
+        self._task_start_index = len(self._full_history)
+        self._task_action_start_index = len(self.action_history)
+        # Both describe a prompt that no longer exists.
+        self.server_token_observation = None
+        self.usage = None
+        self.checkpoint()
+        return True
 
     def clear_history(self) -> None:
         """Clear all history."""

@@ -35,6 +35,7 @@ from copanion.core.side_channel import OrderedSideChannel
 from copanion.tools.iai_widget import validate_widget_return, widget_input_fn_var
 from copanion.research.live_viewer import public_base as research_viewer_base
 from copanion.contracts.events import workflow_shape_signature
+from copanion.core.context import REWIND_UNAVAILABLE
 from copanion.llm.model_catalog import ModelCatalog, ModelSelectionError
 from copanion.llm.model_selection import (
     COMPACT_AT_RANGE,
@@ -1774,6 +1775,14 @@ def create_app(
         shared_state["task_sessions"].pop(session_id, None)
         return {"session_id": session_id, "deleted": True}
 
+    @app.get("/sessions/{session_id}/turns")
+    async def session_turns(session_id: str):
+        """The messages this conversation can go back to, oldest first."""
+        agent = getattr(shared_state.get("components"), "agent", None)
+        if agent is None:
+            raise HTTPException(status_code=503, detail="Agent not initialized")
+        return {"turns": agent.session_turns(session_id)}
+
     @app.post("/sessions/{session_id}/abort")
     async def abort_session(session_id: str):
         """Cancel a specific active task and wait for its terminal cleanup."""
@@ -2640,6 +2649,7 @@ def create_app(
             images=None,
             run_choice=None,
             context_choice=None,
+            rewind_to=None,
         ):
             """Run the agent task and broadcast each event through the session.
 
@@ -2652,6 +2662,7 @@ def create_app(
             turn (paths / URLs / objects), forwarded to the model backbone.
             ``run_choice`` carries the model / reasoning effort selected for
             this run only, ``context_choice`` its context settings.
+            ``rewind_to`` names the message the conversation goes back to.
             """
             side_channel = None
             terminal_cleanup = None
@@ -2724,6 +2735,8 @@ def create_app(
                 selection_kwargs.update(
                     {name: value for name, value in (context_choice or {}).items() if value}
                 )
+                if rewind_to:
+                    selection_kwargs["rewind_to"] = rewind_to
 
                 async for event in agent.run_stream(
                     task_content,
@@ -3401,6 +3414,23 @@ def create_app(
                     # If there's already a running task for this session, abort it
                     # so the new task can take over.
                     existing = sessions.get(session_id)
+                    # An edited message: the conversation goes back to it.
+                    # Refused before anything is touched when it cannot.
+                    rewind_turn = None
+                    if data.get("rewind_to"):
+                        refused = None
+                        if existing and existing.is_active():
+                            refused = "Stop the running task before editing a message."
+                        else:
+                            rewind_turn = next((
+                                turn for turn in agent.session_turns(session_id)
+                                if turn["id"] == data["rewind_to"]
+                            ), None)
+                            if rewind_turn is None:
+                                refused = REWIND_UNAVAILABLE
+                        if refused:
+                            await sender.send_json({"type": "rewind_refused", "message": refused})
+                            continue
                     if existing and existing.is_active():
                         # ``run_task``: only this session's own run is replaced.
                         # It may be queued behind another conversation's run, or
@@ -3453,6 +3483,10 @@ def create_app(
                         "started_at": time.time(),
                         "model": sess.run_model,
                         "reasoning_effort": sess.run_reasoning_effort,
+                        # Every page that shows the conversation cuts it there.
+                        **({"rewound": {
+                            "text": rewind_turn["text"], "sent_at": rewind_turn["sent_at"],
+                        }} if rewind_turn else {}),
                     })
 
                     # Send status (also seeds the buffer so a reconnecting client
@@ -3471,7 +3505,8 @@ def create_app(
                     try:
                         sess.task = asyncio.create_task(
                             run_agent_task(
-                                sess, task, task_images, run_choice, context_choice
+                                sess, task, task_images, run_choice, context_choice,
+                                rewind_turn["id"] if rewind_turn else None,
                             )
                         )
                     finally:

@@ -456,8 +456,8 @@ function saveConversationHistory(conversation = null, deletedId = null, latest =
 
 // The part of a saved conversation that is its thread.
 function savedThread(saved) {
-    const {title, messages, liveTurn, seen, updatedAt} = saved;
-    return {title, messages, liveTurn, seen, updatedAt};
+    const {title, customTitle, messages, liveTurn, seen, updatedAt} = saved;
+    return {title, customTitle, messages, liveTurn, seen, updatedAt};
 }
 
 // Saved conversations carry the work log of each turn. If the browser's
@@ -589,7 +589,7 @@ function saveCurrentConversation() {
     const conversation = {
         ...existing,
         id: state.currentConversationId || existing?.id || generateConversationId(),
-        title: getConversationTitle(state.messages),
+        title: existing?.customTitle || getConversationTitle(state.messages),
         // The messages as they are now, each one copied. What happens to a
         // message later (the server's echo of it arrives, files are attached
         // to it) reaches the saved conversation with the next save and the
@@ -800,6 +800,72 @@ function confirmSessionDeletion(conv) {
     });
 }
 
+// The ⋯ menu of a conversation: one menu for the whole list.
+let _historyMenuFor = null;
+let _renamingConversation = false;
+
+function openHistoryMenu(conversationId, event) {
+    event.stopPropagation();
+    const menu = document.getElementById('historyMenu');
+    _historyMenuFor = conversationId;
+    menu.showPopover();
+    const button = event.currentTarget.getBoundingClientRect();
+    const {offsetWidth: width, offsetHeight: height} = menu;
+    const below = button.bottom + 4;
+    menu.style.left = `${Math.max(8, button.right - width)}px`;
+    menu.style.top = `${below + height > innerHeight - 8 ? button.top - height - 4 : below}px`;
+}
+
+function pickHistoryMenu(action) {
+    document.getElementById('historyMenu').hidePopover();
+    if (action === 'rename') renameConversation(_historyMenuFor);
+    else deleteConversation(_historyMenuFor);
+}
+
+// Rename in place. An empty name goes back to the first message's text.
+function renameConversation(conversationId) {
+    const conv = state.conversationHistory.find(c => c.id === conversationId);
+    const item = historyList.querySelector(`.history-item[data-id="${conversationId}"]`);
+    if (!conv || !item) return;
+    const input = document.createElement('input');
+    input.className = 'history-item-input';
+    input.value = conv.title || '';
+    input.maxLength = 120;
+    input.setAttribute('aria-label', 'Conversation name');
+    input.addEventListener('click', event => event.stopPropagation());
+    let done = false;
+    const finish = save => {
+        if (done) return;
+        done = true;
+        _renamingConversation = false;
+        const name = input.value.trim();
+        if (save && name !== conv.title) setConversationTitle(conversationId, name);
+        historyList._renderedHtml = null;   // the field goes, whatever changed
+        renderHistoryList();
+    };
+    input.addEventListener('keydown', event => {
+        event.stopPropagation();
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Enter') finish(true);
+        else if (event.key === 'Escape') finish(false);
+    });
+    input.addEventListener('blur', () => finish(true));
+    item.querySelector('.history-item-title').replaceWith(input);
+    _renamingConversation = true;
+    input.focus();
+    input.select();
+}
+
+function setConversationTitle(conversationId, name) {
+    state.conversationHistory = readConversationHistory().map(conv => {
+        if (conv.id !== conversationId) return conv;
+        const {customTitle, ...rest} = conv;
+        return name ? {...rest, customTitle: name, title: name}
+            : {...rest, title: getConversationTitle(conv.messages || [])};
+    });
+    writeConversationHistory(state.conversationHistory, conversationId);
+}
+
 async function deleteConversation(conversationId, event) {
     // Stop the click from propagating to the parent (which would load the conversation)
     if (event) {
@@ -849,6 +915,7 @@ function renderStoredMessage(msg) {
             window.Transcript.renderStatic(messageEl, msg);
         }
     }
+    if (msg.role === 'user' && !msg.steer && !msg.answersQuestion) window.MessageEdit?.offer(messageEl);
     if (msg.reportReference) appendReportReference(messageEl, msg.reportReference);
     if (msg.role === 'assistant' && isGeneratedProgressCard(msg.progressCard)) {
         const progressId = String(msg.progressCard.id || '');
@@ -875,11 +942,11 @@ function restoreLiveTurn(snapshot) {
     setStreamingStatusText(el, 'Reconnecting…');
 }
 
-const HISTORY_DELETE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M9 7V4h6v3"/></svg>';
+const HISTORY_MORE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></svg>';
 
 // Render the history list in the sidebar
 function renderHistoryList() {
-    if (!historyList) return;
+    if (!historyList || _renamingConversation) return;
     let html;
     if (state.conversationHistory.length === 0) {
         html = '<div class="history-empty">No conversations yet</div>';
@@ -887,9 +954,9 @@ function renderHistoryList() {
         html = state.conversationHistory.map(conv => {
             const isActive = conv.id === state.currentConversationId;
             const title = escapeHtml(conv.title || 'Untitled conversation');
-            return `<div class="history-item${isActive ? ' active' : ''}" onclick="loadConversation('${conv.id}')">`
+            return `<div class="history-item${isActive ? ' active' : ''}" data-id="${conv.id}" onclick="loadConversation('${conv.id}')">`
                 + `<span class="history-item-title" title="${title}">${title}</span>`
-                + `<button class="history-item-delete" type="button" onclick="deleteConversation('${conv.id}', event)" title="Delete conversation" aria-label="Delete conversation">${HISTORY_DELETE_ICON}</button>`
+                + `<button class="history-item-more" type="button" onclick="openHistoryMenu('${conv.id}', event)" title="More" aria-label="More actions for ${title}">${HISTORY_MORE_ICON}</button>`
                 + `</div>`;
         }).join('');
     }
@@ -2272,6 +2339,7 @@ function connectWebSocket() {
             return;
         }
         console.log('WebSocket disconnected');
+        window.MessageEdit?.release();
         if (state.wsPingInterval) { clearInterval(state.wsPingInterval); state.wsPingInterval = null; }
         statusDot.classList.remove('connected');
         statusDot.classList.add('disconnected');
@@ -2708,7 +2776,12 @@ function handleWebSocketMessage(data) {
             }
             const taskText = data.task || '';
             if (!taskText) break;
-            if (!claimOwnMessage(taskText, 'task', data.seq)) {
+            // An edited message replaces the one it was made from, and all
+            // that followed. A replay may find that already done.
+            const known = !data.rewound ? claimOwnMessage(taskText, 'task', data.seq)
+                : data.replayed && state.messages.some(m => m.echoed === data.seq && m.content === taskText);
+            if (!known) {
+                if (data.rewound) window.MessageEdit?.cut(data.rewound);
                 // Remove the welcome card if still showing.
                 const welcome = messagesContainer.querySelector('.welcome-message');
                 if (welcome) welcome.remove();
@@ -2716,6 +2789,7 @@ function handleWebSocketMessage(data) {
                     ? new Date(data.started_at * 1000).toISOString()
                     : new Date().toISOString();
                 const msgEl = createMessageElement('user', taskText, false, ts);
+                window.MessageEdit?.offer(msgEl);
                 messagesContainer.appendChild(msgEl);
                 state.messages.push({
                     role: 'user', content: taskText, timestamp: ts,
@@ -2910,6 +2984,10 @@ function handleWebSocketMessage(data) {
             break;
         }
 
+        case 'rewind_refused':
+            window.MessageEdit?.release(data.message);
+            break;
+
         case 'steer_applied':
             // The running task has now read the guidance.
             if (state.isStreaming) liveTurn().addStatus('Picked up your guidance.');
@@ -2949,6 +3027,7 @@ function handleWebSocketMessage(data) {
 
         case 'error':
             console.log('Received error event:', data.message);
+            window.MessageEdit?.release();
             showError(data.message);
             if (window.ModelPicker && /^(Unknown model|Invalid (model|reasoning_effort))/.test(String(data.message || ''))) {
                 window.ModelPicker.refresh({force: true});
@@ -3839,7 +3918,7 @@ function showSteerMessage(content, {timestamp = null, echoed, awaitingEcho} = {}
     splitLiveTurnForInsert();
     messagesContainer.appendChild(createMessageElement('user', content, false, at));
     state.messages.push({
-        role: 'user', content, timestamp: at,
+        role: 'user', content, timestamp: at, steer: true,
         ...(awaitingEcho ? {awaitingEcho} : {}),
         ...(typeof echoed === 'number' ? {echoed} : {}),
     });
@@ -4988,6 +5067,7 @@ async function sendMessage() {
     
     // Add user message
     const userMessage = createMessageElement('user', content);
+    window.MessageEdit?.offer(userMessage);
     messagesContainer.appendChild(userMessage);
     
     state.messages.push({

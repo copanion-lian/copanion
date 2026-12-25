@@ -19,7 +19,7 @@
     </script>
     <link rel="icon" type="image/png" href="/chat-static/assets/logo-black.png">
     <link rel="preload" href="/chat-static/vendor/fonts/InstrumentSans-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-    <link rel="stylesheet" href="/chat-static/styles.css?v=20261225b">
+    <link rel="stylesheet" href="/chat-static/styles.css?v=20261225c">
 </head>
 <body>
     <div class="chat-container">
@@ -45,6 +45,10 @@
                         <!-- History items populated by JavaScript -->
                     </div>
                 </div>
+            </div>
+            <div class="history-menu" id="historyMenu" popover="auto">
+                <button type="button" data-action="rename" onclick="pickHistoryMenu('rename')">Rename</button>
+                <button type="button" data-action="delete" onclick="pickHistoryMenu('delete')">Delete</button>
             </div>
             <div class="sidebar-footer">
                 <div class="status-item" title="Connection to the Copanion server">
@@ -330,6 +334,7 @@
     <script src="/chat-static/ws_recovery.js?v=20260818b"></script>
     <script src="/chat-static/model_picker.js?v=20261225b"></script>
     <script src="/chat-static/context_meter.js?v=20261225b"></script>
-    <script src="/chat-static/app.js?v=20261225b"></script>
+    <script src="/chat-static/message_edit.js?v=20261225b"></script>
+    <script src="/chat-static/app.js?v=20261225c"></script>
 </body>
 </html>
