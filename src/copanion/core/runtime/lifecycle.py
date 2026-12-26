@@ -134,13 +134,45 @@ class AgentRunLifecycle:
     This class preserves the historical run-start ordering while moving it out
     of ``ReActLoop``: context/session binding, browser reset, user turn
     insertion, GPU policy, workspace resolution, memory/soul retrieval, prompt
-    construction, skill activation, skill limits, first-step planning, budget
-    initialization, and abort reset. Future runtimes can replace this lifecycle
-    without rewriting loop strategies.
+    construction, skill activation, skill limits, first-step planning, and
+    budget initialization. Future runtimes can replace this lifecycle without
+    rewriting loop strategies.
+
+    Setup never clears a pending Stop: ``Agent._run_scope`` does that when the
+    run starts. A Stop that arrives while setup is running (or that was sent
+    for this run before it began) stays pending, the remaining setup phases
+    are skipped, and the loop ends the run as aborted.
     """
 
     def __init__(self, agent: Any) -> None:
         self.agent = agent
+
+    def _stop_requested(self) -> bool:
+        """True once the user pressed Stop for this run (``Agent.abort()``)."""
+        return bool(getattr(self.agent, "_abort_flag", False))
+
+    def _stopped_setup(self) -> SetupResult:
+        """Result for a run the user stopped while it was still being set up.
+
+        Returned in place of the remaining setup phases (workspace judge,
+        memory retrieval, first-step planner) so that no further model call
+        starts once the Stop has been seen. The loop finds the pending Stop
+        right after setup and ends the run as ``aborted`` without ever using
+        the prompt. Only used before skill limits are applied, so the current
+        limits are the ones ``cleanup`` has to restore.
+        """
+        return SetupResult(
+            metadata={
+                "system_prompt": "",
+                "base_system_prompt": "",
+                "original_max_steps": self.agent.max_steps,
+                "original_max_reflections": self.agent.max_reflections,
+                "start_time": time.time(),
+                "initial_step": 0,
+                "initial_tool_call_count": 0,
+                "initial_reflection_count": 0,
+            }
+        )
 
     async def setup(self, request: Any, state: Any) -> SetupResult:
         task = request.task
@@ -190,6 +222,8 @@ class AgentRunLifecycle:
             0,
         )
 
+        turn_id, self.agent._turn_id = getattr(self.agent, "_turn_id", None), None
+        named = {"turn_id": turn_id} if turn_id else {}
         if images:
             from copanion.core.multimodal import build_user_content
 
@@ -197,10 +231,10 @@ class AgentRunLifecycle:
             self.agent.context.add_message(
                 MessageRole.USER,
                 user_content,
-                metadata={"has_images": True, "image_count": len(images)},
+                metadata={"has_images": True, "image_count": len(images), **named},
             )
         else:
-            self.agent.context.add_message(MessageRole.USER, task)
+            self.agent.context.add_message(MessageRole.USER, task, metadata=named)
 
         self.agent._apply_gpu_policy_from_text(task, source="task")
         self.agent._pending_steers = []
@@ -245,7 +279,15 @@ class AgentRunLifecycle:
         self.agent._research_initial_instruction = task
         self.agent._research_followup_instructions = []
         self.agent._research_instruction_enabled = False
+        # The user turn is recorded and per-task state is reset by now, so an
+        # aborted run leaves the same history as one stopped at step 0. From
+        # here on every phase can wait on a model or on I/O; stop between
+        # phases instead of starting the next one after a Stop.
+        if self._stop_requested():
+            return self._stopped_setup()
         await self.agent._resolve_and_apply_workspace(task)
+        if self._stop_requested():
+            return self._stopped_setup()
         execution = getattr(self.agent, "_exec_ctx", state.execution)
         if getattr(execution, "subagent_depth", 0) == 0:
             execution.metadata["time_reference_allowed"] = True
@@ -299,6 +341,11 @@ class AgentRunLifecycle:
             except Exception as e:
                 logger.warning(f"Constitution loading failed (non-fatal): {e}")
 
+        # Memory/soul retrieval awaited above: a Stop may have arrived since.
+        # Do not go on to activate a skill or start the first-step planner.
+        if self._stop_requested():
+            return self._stopped_setup()
+
         self.agent._task_memory_context = memory_context
         prompt_service = getattr(self.agent, "_prompt_composer", None)
         build_system_prompt = getattr(prompt_service, "build_system_prompt", None)
@@ -329,7 +376,10 @@ class AgentRunLifecycle:
             record_instructions()
 
         self.agent._schedule_created_this_run = False
-        self.agent.reset_abort()
+        # No ``reset_abort()`` here: clearing the flag at the end of setup
+        # discarded a Stop pressed while setup was running. The flag is reset
+        # when the run starts (``Agent._run_scope``); a Stop still pending at
+        # this point is picked up by the loop right after setup returns.
         self.agent._budget_breach_announced = False
 
         return SetupResult(

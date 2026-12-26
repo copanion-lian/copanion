@@ -5,6 +5,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import logging
 import shutil
 import time
 import uuid
@@ -12,6 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Optional, List
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from fastapi import FastAPI, HTTPException, WebSocket, UploadFile, File, Form
 from fastapi import WebSocketDisconnect
@@ -22,6 +24,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from loguru import logger
 
+from copanion import __version__
 from copanion.core.bootstrap import (
     bootstrap_agent,
     create_browser_context,
@@ -32,8 +35,31 @@ from copanion.core.side_channel import OrderedSideChannel
 from copanion.tools.iai_widget import validate_widget_return, widget_input_fn_var
 from copanion.research.live_viewer import public_base as research_viewer_base
 from copanion.contracts.events import workflow_shape_signature
+from copanion.core.context import REWIND_UNAVAILABLE
+from copanion.llm.model_catalog import ModelCatalog, ModelSelectionError
+from copanion.llm.model_selection import (
+    COMPACT_AT_RANGE,
+    CONTEXT_WINDOW_RANGE,
+    token_setting,
+)
 from copanion.utils.config import get_settings
 from copanion.utils.atomic import atomic_write_text
+from copanion.utils.downloads import download_url_for_path
+from copanion.api.workspace_preview import (
+    AgentFileChangeTracker,
+    RefuseSandboxedPages,
+    build_panel_page_response,
+    build_raw_file_response,
+    classify_raw_file,
+    list_workspace_folder,
+    shown_in_panel,
+    workspace_raw_url,
+)
+from copanion.api.background_tasks import (
+    describe_background_task,
+    list_background_tasks,
+    stop_background_task,
+)
 from copanion.api.models import (
     RunTaskRequest,
     RunTaskResponse,
@@ -355,6 +381,26 @@ def is_text_file(file_path: Path, *, probe: bool = True) -> bool:
     return False
 
 
+def _resolve_workspace_file(path: str) -> tuple[Path, Path]:
+    """Resolve a FILE_BASE_PATH-relative ``path`` for the workspace routes.
+
+    Returns ``(base, target)``, both fully resolved. Anything that ends up
+    outside the base after following ``..`` and symlinks is refused, so the
+    routes that share this helper enforce the same boundary.
+    """
+    settings = get_settings()
+    if not settings.file_base_path:
+        raise HTTPException(status_code=500, detail="FILE_BASE_PATH not configured")
+
+    base = Path(settings.file_base_path).resolve()
+    try:
+        target = (base / path).resolve()
+        target.relative_to(base)
+    except (ValueError, OSError):
+        raise HTTPException(status_code=403, detail="Access denied")
+    return base, target
+
+
 class _TaskSession:
     """Server-side state for a streaming agent task addressable by ``session_id``.
 
@@ -411,7 +457,14 @@ class _TaskSession:
         self._progress_action_tasks: dict[str, asyncio.Task] = {}
         self._progress_persist_lock = asyncio.Lock()
         self._pending_widgets: dict[str, tuple[dict, asyncio.Future]] = {}
+        # The ask_human question the task is waiting on, and the lock that
+        # makes a second question wait for the first to be answered.
+        self._pending_question: tuple[dict, asyncio.Future] | None = None
+        self._question_lock = asyncio.Lock()
         self.workspace_path: str | None = None
+        # What this session's task runs on, known once the task starts.
+        self.run_model: Optional[str] = None
+        self.run_reasoning_effort: Optional[str] = None
 
     def is_active(self) -> bool:
         return self.task is not None and not self.task.done()
@@ -430,7 +483,15 @@ class _TaskSession:
         """Return a cursor valid for this incarnation of the event stream."""
         if client_stream_id != self.stream_id:
             return 0, True
-        return max(0, int(last_seen_seq)), False
+        cursor = max(0, int(last_seen_seq))
+        # The client has seen later numbers of this stream than this object
+        # has given out: the session was restored after a restart from a
+        # snapshot taken before its last events (a scheduled result, a
+        # report action). Carry on after what the client has seen. A number
+        # used twice would look to that client like an event it already has.
+        if cursor >= self._next_seq:
+            self._next_seq = cursor + 1
+        return cursor, False
 
     def append_event(self, event: dict) -> None:
         event_type = event.get("type")
@@ -448,7 +509,9 @@ class _TaskSession:
                     oldest = next(iter(self._progress_card_history))
                     self._progress_card_history.pop(oldest, None)
                     self._resolved_progress_cards.discard(oldest)
-                self._progress_card_history[card_id] = copy.deepcopy(event)
+                self._progress_card_history[card_id] = {
+                    **copy.deepcopy(event), "shown_at": time.time(),
+                }
         if event_type == "plan_update" and isinstance(event.get("plan"), dict):
             self._latest_plan = dict(event["plan"])
         elif event_type == "workflow_status":
@@ -628,6 +691,14 @@ class _TaskSession:
         event["stream_id"] = self.stream_id
         event["seq"] = self._next_seq
         self._next_seq += 1
+        # The event that ends the run says what the run used. A client that
+        # was not there for the start of it (reloaded since, or showing
+        # another conversation at the time) can then still name the model
+        # under the answer.
+        if (self.run_model and "model" not in event
+                and event.get("type") in ("final_result", "aborted")):
+            event["model"] = self.run_model
+            event["reasoning_effort"] = self.run_reasoning_effort
         if mark_progress:
             self.last_progress_at = time.monotonic()
         self.append_event(event)
@@ -670,6 +741,8 @@ class _TaskSession:
         for _, future in self._pending_widgets.values():
             if not future.done():
                 future.cancel()
+        if self._pending_question is not None and not self._pending_question[1].done():
+            self._pending_question[1].cancel()
 
     async def request_widget(self, request: dict) -> dict:
         widget_id = request["widget_id"]
@@ -710,6 +783,55 @@ class _TaskSession:
         self.last_progress_at = time.monotonic()
         future.set_result(copy.deepcopy(response))
         return None
+
+    async def ask_human(self, question: str) -> str:
+        """Put a question from the running task to the user and wait for the answer.
+
+        The question belongs to the session, not to the socket that started
+        the task: it is buffered like every other event and repeated to a
+        client that subscribes while it is still open. The user can therefore
+        answer after a page reload, after looking at another conversation, or
+        from another tab, and every client watching is told once it has been
+        answered.
+        """
+        async with self._question_lock:
+            request = {"question_id": uuid.uuid4().hex, "question": question}
+            future = asyncio.get_running_loop().create_future()
+            self._pending_question = (request, future)
+            try:
+                await self.broadcast({"type": "ask_human", **request})
+                response = await future
+                await self.broadcast({
+                    "type": "ask_human_answered",
+                    "question_id": request["question_id"],
+                    "response": response,
+                })
+                return response
+            finally:
+                self._pending_question = None
+                if not future.done():
+                    future.cancel()
+
+    def pending_question(self) -> dict | None:
+        """Return the question the task is waiting on, if any."""
+        if self._pending_question is None or self._pending_question[1].done():
+            return None
+        return dict(self._pending_question[0])
+
+    def answer_question(self, response: str, question_id: str | None = None) -> bool:
+        """Hand the user's answer to the waiting task.
+
+        Returns False when no question is open, or when ``question_id`` names
+        a question other than the open one (an answer that arrives late).
+        """
+        if self._pending_question is None or self._pending_question[1].done():
+            return False
+        request, future = self._pending_question
+        if question_id and question_id != request["question_id"]:
+            return False
+        self.last_progress_at = time.monotonic()
+        future.set_result(response)
+        return True
 
     def buffer_event(self, event: dict) -> dict:
         """Stamp + buffer a terminal/out-of-band event WITHOUT awaiting a send.
@@ -828,6 +950,15 @@ def _workspace_relative_to_base(
         return None
     value = relative.as_posix().strip("/")
     return value or None
+
+
+def _agent_active_workspace(agent) -> Optional[str]:
+    """The agent's currently bound workspace directory, if any."""
+    try:
+        workspace = agent.context.get_environment_state("active_workspace")
+    except Exception:
+        return None
+    return workspace if isinstance(workspace, str) and workspace else None
 
 
 def _refresh_session_workspace(
@@ -982,6 +1113,18 @@ def _load_progress_card_state_sync(
         str(progress_id) for progress_id in resolved if progress_id
     )
     return loaded
+
+
+def _drop_progress_cards_since_sync(session_id: str, since: float) -> None:
+    """Forget the saved cards of turns that a conversation went back over."""
+    saved = _TaskSession(session_id)
+    if not _load_progress_card_state_sync(saved):
+        return
+    saved._progress_card_history = {
+        card_id: event for card_id, event in saved._progress_card_history.items()
+        if (event.get("shown_at") or since) < since
+    }
+    _persist_progress_card_state_sync(saved)
 
 
 def _prune_terminal_sessions_sync(
@@ -1252,6 +1395,22 @@ async def _initialize_api_browser(settings):
     )
 
 
+def _loggable_request(record: logging.LogRecord) -> bool:
+    """False for the page's own look at the background tasks every few seconds,
+    which would bury the requests worth reading."""
+    args = record.args
+    return not (
+        isinstance(args, tuple)
+        and len(args) == 5
+        and args[1] == "GET"
+        and str(args[2]).startswith("/background-tasks")
+        and args[4] == 200
+    )
+
+
+logging.getLogger("uvicorn.access").addFilter(_loggable_request)
+
+
 def create_app(
     max_steps: Optional[int] = None,
     timeout: Optional[int] = None,
@@ -1267,6 +1426,10 @@ def create_app(
     Returns:
         FastAPI application
     """
+    # Held while a conversation's run is being replaced (see the task request in
+    # the WebSocket handler). Weak: a lock lives as long as someone holds it.
+    run_start_locks: "WeakValueDictionary[str, asyncio.Lock]" = WeakValueDictionary()
+
     # Shared state for the app
     shared_state = {
         'playwright': None,
@@ -1446,7 +1609,7 @@ def create_app(
     app = FastAPI(
         title="Copanion API",
         description="API for generalist AI agent",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
 
@@ -1463,14 +1626,19 @@ def create_app(
         allow_headers=["*"],
     )
 
-    # Disable browser caching for frontend static assets (JS/CSS/HTML)
+    app.add_middleware(RefuseSandboxedPages)
+
+    # Disable browser caching for frontend static assets (JS/CSS/HTML).  The
+    # bundled fonts are the exception: they do not change under their names,
+    # and fetching them again on every load shows the text in the fallback
+    # face first.
     class NoCacheStaticMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request: Request, call_next):
             response = await call_next(request)
-            if (
-                request.url.path.startswith("/chat-static")
-                or request.url.path in {"/", "/chat"}
-            ):
+            path = request.url.path
+            if path.startswith("/chat-static/vendor/fonts/") and response.status_code in (200, 304):
+                response.headers["Cache-Control"] = "public, max-age=86400"
+            elif path.startswith("/chat-static") or path in {"/", "/chat"}:
                 response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
                 response.headers["Pragma"] = "no-cache"
                 response.headers["Expires"] = "0"
@@ -1523,7 +1691,7 @@ def create_app(
             # Fallback to JSON response if no UI file
             return {
                 "message": "Copanion API",
-                "version": "0.1.0",
+                "version": __version__,
                 "description": "API for generalist AI agent",
                 "endpoints": {
                     "health": "/health - Health check endpoint",
@@ -1579,7 +1747,7 @@ def create_app(
         )
         return HealthCheckResponse(
             status="degraded" if stalled_tasks else "healthy",
-            version="0.1.0",
+            version=__version__,
             tools_count=len(agent.tools) if agent else 0,
             llm_configured=components.llm_client is not None if components else False,
             active_tasks=len(active_sessions),
@@ -1621,6 +1789,14 @@ def create_app(
         shared_state["task_sessions"].pop(session_id, None)
         return {"session_id": session_id, "deleted": True}
 
+    @app.get("/sessions/{session_id}/turns")
+    async def session_turns(session_id: str):
+        """The messages this conversation can go back to, oldest first."""
+        agent = getattr(shared_state.get("components"), "agent", None)
+        if agent is None:
+            raise HTTPException(status_code=503, detail="Agent not initialized")
+        return {"turns": agent.session_turns(session_id)}
+
     @app.post("/sessions/{session_id}/abort")
     async def abort_session(session_id: str):
         """Cancel a specific active task and wait for its terminal cleanup."""
@@ -1653,6 +1829,53 @@ def create_app(
             "stopped": True,
             "terminal_event_delivered": session.terminal_event_delivered(),
         }
+
+    def _model_catalog() -> Optional[ModelCatalog]:
+        """Model list for the picker, bound to the agent's LLM client."""
+        components = shared_state.get('components')
+        agent = components.agent if components else None
+        if not agent:
+            return None
+        llm_client = getattr(components, 'llm_client', None)
+        if llm_client is None:
+            llm_client = getattr(agent, 'llm_client', None)
+        catalog = shared_state.get('model_catalog')
+        if catalog is None or catalog.llm_client is not llm_client:
+            catalog = ModelCatalog(llm_client)
+            shared_state['model_catalog'] = catalog
+        return catalog
+
+    @app.get("/api/models")
+    async def list_models(refresh: bool = False):
+        """Models and reasoning efforts a run can select (WebUI picker)."""
+        catalog = _model_catalog()
+        if catalog is None:
+            raise HTTPException(status_code=500, detail="Agent not initialized")
+        return await catalog.get(refresh=refresh)
+
+    @app.get("/background-tasks")
+    async def background_tasks(session_id: str = ""):
+        """Commands and subagents running beside a conversation."""
+        base = get_settings().file_base_path or "/tmp"
+        return await asyncio.to_thread(list_background_tasks, base, session_id)
+
+    @app.get("/background-tasks/{task_id}")
+    async def background_task(task_id: str):
+        """One background task, with its input and the end of its output."""
+        base = get_settings().file_base_path or "/tmp"
+        task = await asyncio.to_thread(describe_background_task, base, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Background task not found")
+        return task
+
+    @app.post("/background-tasks/{task_id}/stop")
+    async def stop_task_in_background(task_id: str):
+        """Stop one background task; the conversation goes on."""
+        base = get_settings().file_base_path or "/tmp"
+        task = await asyncio.to_thread(stop_background_task, base, task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Background task not found")
+        return task
 
     @app.get("/api/userinfo")
     async def local_userinfo():
@@ -1707,6 +1930,13 @@ def create_app(
         if not agent:
             raise HTTPException(status_code=500, detail="Agent not initialized")
 
+        try:
+            run_choice = await _model_catalog().resolve(
+                request.model, request.reasoning_effort
+            )
+        except ModelSelectionError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
         viewer_token = research_viewer_base.set(str(http_request.base_url))
         try:
             logger.info(f"Running task: {request.task}")
@@ -1722,6 +1952,11 @@ def create_app(
             run_kwargs = {"images": request.images}
             if request.session_id:
                 run_kwargs["session_id"] = request.session_id
+            # Per-run model / reasoning effort; absent keeps the defaults.
+            if run_choice.model:
+                run_kwargs["model"] = run_choice.model
+            if run_choice.reasoning_effort:
+                run_kwargs["reasoning_effort"] = run_choice.reasoning_effort
             result = await agent.run(request.task, **run_kwargs)
 
             return RunTaskResponse(
@@ -1755,11 +1990,23 @@ def create_app(
 
     @app.post("/context/clear", response_model=ClearContextResponse)
     async def clear_context():
-        """Clear context."""
+        """Clear the context of the session the agent is bound to.
+
+        Refused while a task is running: the task is working in that context,
+        and emptying it mid-run makes the agent lose what it has done so far.
+        """
         components = shared_state.get('components')
         agent = components.agent if components else None
         if not agent:
             raise HTTPException(status_code=500, detail="Agent not initialized")
+        if any(
+            session.is_active()
+            for session in shared_state["task_sessions"].values()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A task is running; stop it before clearing the context",
+            )
 
         agent.clear_context()
 
@@ -2030,6 +2277,9 @@ def create_app(
         Returns a recursive file tree.  Only serves directories under
         FILE_BASE_PATH to prevent path traversal.
 
+        The tree stops a few levels down; a folder below that comes without
+        its children, marked ``truncated``. See ``list_workspace_folder``.
+
         Args:
             path: Relative path under FILE_BASE_PATH (e.g., "research/deepsearch20260420v2/workspace")
         """
@@ -2057,36 +2307,10 @@ def create_app(
                 "missing": True,
             }
 
-        def scan_dir(dir_path: Path, depth: int = 0) -> list:
-            if depth > 4:  # Limit recursion depth
-                return []
-            items = []
-            try:
-                for entry in sorted(dir_path.iterdir()):
-                    info = {
-                        "name": entry.name,
-                        "path": str(entry.relative_to(base)),
-                        "type": "dir" if entry.is_dir() else "file",
-                    }
-                    if entry.is_file():
-                        try:
-                            stat = entry.stat()
-                            info["size"] = stat.st_size
-                            info["modified"] = datetime.fromtimestamp(stat.st_mtime).isoformat()
-                        except OSError:
-                            info["size"] = 0
-                            info["modified"] = ""
-                    elif entry.is_dir():
-                        info["children"] = scan_dir(entry, depth + 1)
-                    items.append(info)
-            except PermissionError:
-                pass
-            return items
-
         return {
             "root": str(target),
             "relative": str(target.relative_to(base)),
-            "files": await asyncio.to_thread(scan_dir, target),
+            "files": await asyncio.to_thread(list_workspace_folder, base, target),
         }
 
     @app.get("/sessions/{session_id}/progress/{report_id}/evidence")
@@ -2144,26 +2368,18 @@ def create_app(
         """Read a file's content from the workspace.
 
         Returns the raw text content for text files, or metadata for binary files.
-        Only serves files under FILE_BASE_PATH.
+        Only serves files under FILE_BASE_PATH. Every response carries
+        ``raw_url``, the inline-view URL served by ``/workspace/raw/...``.
         """
-        settings = get_settings()
-        if not settings.file_base_path:
-            raise HTTPException(status_code=500, detail="FILE_BASE_PATH not configured")
-
-        base = Path(settings.file_base_path).resolve()
-        file_path = (base / path).resolve()
-
-        # Prevent path traversal
-        try:
-            file_path.relative_to(base)
-        except ValueError:
-            raise HTTPException(status_code=403, detail="Access denied")
+        base, file_path = _resolve_workspace_file(path)
 
         if not await asyncio.to_thread(file_path.is_file):
             raise HTTPException(status_code=404, detail="File not found")
 
         stat = await asyncio.to_thread(file_path.stat)
         ext = file_path.suffix.lower()
+        rel = file_path.relative_to(base)
+        raw_url = workspace_raw_url(rel)
 
         if await asyncio.to_thread(is_text_file, file_path):
             try:
@@ -2177,19 +2393,17 @@ def create_app(
                     content = content[:512_000] + "\n\n... (truncated at 500KB)"
                 return {
                     "name": file_path.name,
-                    "path": str(file_path.relative_to(base)),
+                    "path": str(rel),
                     "type": "text",
                     "extension": ext,
                     "size": stat.st_size,
                     "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
                     "content": content,
+                    "raw_url": raw_url,
                 }
             except Exception as e:
                 raise HTTPException(status_code=500, detail=f"Failed to read file: {e}")
         else:
-            # For binary files, provide download URL with relative path
-            rel_path = str(file_path.relative_to(base))
-
             # Determine if this is a viewable file type (image or PDF)
             image_exts = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.svg'}
             file_type = "binary"
@@ -2200,13 +2414,41 @@ def create_app(
 
             return {
                 "name": file_path.name,
-                "path": rel_path,
+                "path": str(rel),
                 "type": file_type,
                 "extension": ext,
                 "size": stat.st_size,
                 "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
-                "download_url": f"/download?path={rel_path}",
+                # Percent-encoded so names with spaces, '#', '?' or '&' survive.
+                "download_url": download_url_for_path(file_path),
+                "raw_url": raw_url,
             }
+
+    @app.head("/workspace/raw/{path:path}", include_in_schema=False)
+    @app.get("/workspace/raw/{path:path}")
+    async def read_workspace_raw(path: str, request: Request):
+        """Serve one workspace file inline with a media type browsers render.
+
+        Backs the preview panel: HTML/SVG are sandboxed into an opaque
+        origin, PDFs/images/media keep their real type, other text is
+        ``text/plain`` and everything else downloads. Honours Range and
+        conditional requests, so an open preview can be revalidated with a
+        cheap ``HEAD`` or ``If-None-Match``.
+        """
+        _base, file_path = _resolve_workspace_file(path)
+
+        if await asyncio.to_thread(file_path.is_dir):
+            raise HTTPException(status_code=400, detail="Path is a directory")
+        if not await asyncio.to_thread(file_path.is_file):
+            raise HTTPException(status_code=404, detail="File not found")
+
+        stat_result = await asyncio.to_thread(file_path.stat)
+        kind = await asyncio.to_thread(classify_raw_file, file_path, is_text_file)
+        if request.method == "GET" and shown_in_panel(request.query_params, request.headers):
+            page = await asyncio.to_thread(build_panel_page_response, file_path, kind)
+            if page is not None:
+                return page
+        return build_raw_file_response(file_path, stat_result, kind, request.headers)
 
     @app.get("/workspace/resolve")
     async def resolve_workspace_path(path: str):
@@ -2387,21 +2629,25 @@ def create_app(
         # it starts a task; cleared on disconnect.
         active_session: Optional[_TaskSession] = None
 
-        # ── ask_human over WebSocket ──
-        # Queue for receiving human responses from the frontend.
-        ask_human_queue: asyncio.Queue = asyncio.Queue()
+        def watched_session() -> Optional[_TaskSession]:
+            """The session this socket watches, as it stands now.
 
-        async def ws_ask_human_input_fn(question: str) -> str:
-            """Send an ask_human prompt to the frontend and wait for the response."""
-            await sender.send_json({
-                "type": "ask_human",
-                "question": question,
-            })
-            # Block until the frontend sends back an ask_human_response
-            response = await ask_human_queue.get()
-            return response
+            A task started from another socket on the same conversation (a
+            second tab, another device) replaces the session object under the
+            same id and takes its watchers along, this socket included. What
+            the client sends next (Stop, a widget reply, an answer) is meant
+            for that run, not for the finished object this socket still holds.
+            """
+            nonlocal active_session
+            if active_session is not None:
+                current = shared_state['task_sessions'].get(active_session.session_id)
+                if current is not None and sender in current.subscribers:
+                    active_session = current
+            return active_session
 
-        # Import the ContextVar so we can set it per-task.
+        # ask_human questions go through the task session (see
+        # ``_TaskSession.ask_human``). Import the ContextVar so we can set it
+        # per-task.
         from copanion.tools.human_ai_coo.ask_human import ask_human_input_fn_var
 
         # Flush any pending scheduler deliveries on connect
@@ -2411,7 +2657,14 @@ def create_app(
             except Exception as e:
                 logger.warning(f"Failed to flush pending deliveries: {e}")
 
-        async def run_agent_task(session: _TaskSession, task_content: str, images=None):
+        async def run_agent_task(
+            session: _TaskSession,
+            task_content: str,
+            images=None,
+            run_choice=None,
+            context_choice=None,
+            turn_id=None,
+        ):
             """Run the agent task and broadcast each event through the session.
 
             The agent task is intentionally decoupled from the lifetime of any
@@ -2421,6 +2674,9 @@ def create_app(
 
             ``images`` carries optional native image attachments for the user
             turn (paths / URLs / objects), forwarded to the model backbone.
+            ``run_choice`` carries the model / reasoning effort selected for
+            this run only, ``context_choice`` its context settings.
+            ``turn_id`` names the message, so that it can be gone back to.
             """
             side_channel = None
             terminal_cleanup = None
@@ -2482,6 +2738,19 @@ def create_app(
                     _record_report_delivery(event, outcome)
 
                 side_channel = OrderedSideChannel(_deliver_side_event)
+                file_changes = AgentFileChangeTracker()
+                announced_workspace: str | None = None
+
+                selection_kwargs = {}
+                if run_choice is not None and run_choice.model:
+                    selection_kwargs["model"] = run_choice.model
+                if run_choice is not None and run_choice.reasoning_effort:
+                    selection_kwargs["reasoning_effort"] = run_choice.reasoning_effort
+                selection_kwargs.update(
+                    {name: value for name, value in (context_choice or {}).items() if value}
+                )
+                if turn_id:
+                    selection_kwargs["turn_id"] = turn_id
 
                 async for event in agent.run_stream(
                     task_content,
@@ -2489,9 +2758,20 @@ def create_app(
                     session_id=session.session_id,
                     publish_current_session=True,
                     on_tool_event=side_channel.emit,
+                    **selection_kwargs,
                 ):
                     logger.debug(f"Sending WebSocket event: {event.get('type')}")
-                    _refresh_session_workspace(session, agent)
+                    # A run stopped while it was queued behind another
+                    # conversation's run never held the agent, whose active
+                    # workspace then belongs to that other conversation.
+                    if getattr(agent, "_run_lock_owner", current_task) is current_task:
+                        workspace_now = _refresh_session_workspace(session, agent)
+                        # Name the folder this task works in, so the page can list
+                        # what the task makes there whichever way it is written
+                        # (the file tools report their writes; shell commands do not).
+                        if workspace_now and workspace_now != announced_workspace:
+                            announced_workspace = workspace_now
+                            await session.broadcast({"type": "workspace", "path": workspace_now})
                     # Suppress watchdog-poll noise from the WebUI step
                     # stream to keep the agent-steps panel readable on
                     # long batch-judgment runs (the progress bar
@@ -2533,24 +2813,27 @@ def create_app(
                             )
                             _record_report_delivery(clear_event, outcome)
 
-                    # Broadcast file_changed when agent writes a file
-                    if (event.get("type") == "tool_result"
-                            and event.get("tool_name") == "write_file"
-                            and event.get("success")):
-                        _tool_input = event.get("tool_input", {})
-                        _file_path = _tool_input.get("path", "") if isinstance(_tool_input, dict) else ""
-                        if _file_path:
-                            settings = get_settings()
-                            _base = Path(settings.file_base_path).resolve() if settings.file_base_path else None
-                            _abs = (Path(_file_path) if os.path.isabs(_file_path)
-                                    else (_base / _file_path) if _base else None)
-                            if _abs and _abs.is_file():
-                                try:
-                                    _rel = str(_abs.resolve().relative_to(_base))
-                                    _st = _abs.stat()
-                                    await broadcast_file_changed(_rel, _st.st_mtime, _st.st_size, by="agent")
-                                except (ValueError, OSError):
-                                    pass
+                    # Tell open previews when the agent changes a workspace
+                    # file. tool_result events do not repeat the tool input,
+                    # so it is remembered from tool_start and paired here.
+                    _event_type = event.get("type")
+                    if _event_type == "tool_start":
+                        file_changes.note_start(event)
+                    elif _event_type in ("tool_result", "tool_error"):
+                        try:
+                            _changes = await asyncio.to_thread(
+                                file_changes.changes_for_result,
+                                event,
+                                base_path=get_settings().file_base_path,
+                                active_workspace=_agent_active_workspace(agent),
+                            )
+                            for _change in _changes:
+                                # To the pages of this conversation only: the
+                                # page follows these to the task's folder, and
+                                # another conversation must not be moved by it.
+                                await session.broadcast(_change)
+                        except Exception as exc:
+                            logger.debug(f"file_changed detection failed: {exc}")
 
                     # Check if aborted or final
                     if event.get("type") in ("aborted", "final_result"):
@@ -2664,7 +2947,8 @@ def create_app(
                             "message": "No task is currently running",
                         })
                         return
-                    agent.abort()
+                    # Aimed at this conversation's run, like the Stop button.
+                    agent.abort(run_task=getattr(sess, "task", None))
                     sess.resolve_progress_card(action_return["progress_id"])
                     await _persist_progress_card_state(sess)
                 elif action == "request_details":
@@ -2717,6 +3001,7 @@ def create_app(
                 # Receive message from client
                 data = await websocket.receive_json()
                 msg_type = data.get("type", "task")
+                watched_session()
 
                 # Handle keepalive ping — frontend pings periodically to
                 # detect silently-dropped connections (proxy idle timeouts).
@@ -2813,6 +3098,22 @@ def create_app(
                         for request, future in sess._pending_widgets.values()
                         if not future.done()
                     ]
+                    # A question the task is still waiting on. The client may
+                    # have seen it before (a reload, a look at another
+                    # conversation), in which case it is not part of the
+                    # replay: say again that it is open.
+                    open_question = sess.pending_question()
+                    question_restores = [
+                        {
+                            "type": "ask_human", **open_question,
+                            "session_id": sess.session_id, "stream_id": sess.stream_id,
+                            "replayed": True, "pending": True,
+                        }
+                    ] if open_question is not None and not any(
+                        ev.get("type") == "ask_human"
+                        and ev.get("question_id") == open_question["question_id"]
+                        for ev in pending
+                    ) else []
                     logger.info(
                         f"WS subscribed connection_id={connection_id} "
                         f"session={session_id} "
@@ -2824,12 +3125,16 @@ def create_app(
                     await sender.send_json_wait({
                         "type": "subscribed",
                         "active": sess.is_active(),
-                        "replay_count": len(pending) + len(progress_restores) + len(widget_restores),
+                        "replay_count": (
+                            len(pending) + len(progress_restores)
+                            + len(widget_restores) + len(question_restores)
+                        ),
                         "session_id": session_id,
                         "stream_id": sess.stream_id,
                         "cursor_reset": cursor_reset,
                         "status_snapshot": sess.status_snapshot(),
                     })
+                    overtaken = False
                     while True:
                         pending = [
                             ev for ev in sess.events
@@ -2837,7 +3142,8 @@ def create_app(
                         ]
                         for ev in pending:
                             replay_ev = dict(ev)
-                            replay_ev["replayed"] = True
+                            if not overtaken:
+                                replay_ev["replayed"] = True
                             await sender.send_json_wait(replay_ev)
                             replay_after = max(
                                 replay_after,
@@ -2865,11 +3171,30 @@ def create_app(
                                 if (waiting is not None and not waiting[1].done()
                                         and waiting[0]["invocation_id"] == restored["widget"]["invocation_id"]):
                                     await sender.send_json_wait(restored)
+                            for restored in question_restores:
+                                waiting = sess.pending_question()
+                                if (waiting is not None
+                                        and waiting["question_id"] == restored["question_id"]):
+                                    await sender.send_json_wait(restored)
                             progress_restores = []
                             widget_restores = []
+                            question_restores = []
                             if any(
                                 ev.get("seq", 0) > replay_after for ev in sess.events
                             ):
+                                continue
+                            current = sessions.get(session_id)
+                            if (current is not None and current is not sess
+                                    and current.subscribers is sess.subscribers):
+                                # A task started from another socket replaced
+                                # the session while this replay was being
+                                # sent. Its events so far were broadcast before
+                                # this socket was a watcher: send them now, as
+                                # the live events they are for this client
+                                # (the numbering carries on across the two).
+                                sess = current
+                                active_session = sess
+                                overtaken = True
                                 continue
                             sess.subscribers.add(sender)
                             break
@@ -2949,7 +3274,13 @@ def create_app(
                 if msg_type == "abort":
                     sess = active_session
                     if agent and sess and sess.is_active():
-                        agent.abort()
+                        # Aimed at this session's task. One agent serves every
+                        # conversation, so a plain abort() would stop whichever
+                        # run is in progress (another conversation's when this
+                        # one is queued behind it), and would be cleared at run
+                        # start when it is handled before this task's first
+                        # slice (a Stop sent right behind the message).
+                        agent.abort(run_task=sess.task)
                         logger.info("Abort request received from client")
                         await sender.send_json({
                             "type": "abort_received",
@@ -3018,11 +3349,31 @@ def create_app(
                         })
                     continue
 
-                # Handle ask_human response from frontend
+                # Handle ask_human response from frontend. The answer goes
+                # to the session this socket is watching, whichever socket
+                # the task was started from.
                 if msg_type == "ask_human_response":
                     response_text = data.get("response", "")
-                    await ask_human_queue.put(response_text)
-                    logger.info(f"Received ask_human response from frontend ({len(response_text)} chars)")
+                    sess = active_session
+                    delivered = (
+                        sess is not None
+                        and (data.get("session_id") or sess.session_id) == sess.session_id
+                        and sess.answer_question(response_text, data.get("question_id"))
+                    )
+                    if delivered:
+                        logger.info(
+                            f"Received ask_human response from frontend "
+                            f"(session={sess.session_id}, {len(response_text)} chars)"
+                        )
+                    else:
+                        logger.warning(
+                            "Dropped an ask_human response: no question is open "
+                            f"(session={sess.session_id if sess else None})"
+                        )
+                        await sender.send_json({
+                            "type": "info",
+                            "message": "Copanion is not waiting for an answer; the reply was not used.",
+                        })
                     continue
 
                 # Handle regular task
@@ -3043,70 +3394,144 @@ def create_app(
                     })
                     continue
 
+                # Per-run model / reasoning effort. Checked before the session
+                # is touched, so a rejected request never aborts a running task.
+                try:
+                    run_choice = await _model_catalog().resolve(
+                        data.get("model"), data.get("reasoning_effort")
+                    )
+                    context_choice = {
+                        "context_window": token_setting(
+                            "context_window", data.get("context_window"), CONTEXT_WINDOW_RANGE
+                        ),
+                        "compact_at": token_setting(
+                            "compact_at", data.get("compact_at"), COMPACT_AT_RANGE
+                        ),
+                    }
+                except (ModelSelectionError, ValueError) as e:
+                    await sender.send_json({
+                        "type": "error",
+                        "message": str(e),
+                    })
+                    continue
+
                 # Get session ID from request (for file uploads / resume)
                 session_id = data.get("session_id", "default")
                 _set_active_webui_session(shared_state, session_id, sender)
-                sessions = shared_state['task_sessions']
-                _gc_task_sessions(sessions)
+                # One start at a time per conversation: two tabs may both send
+                # while a run is still being stopped, and each would then start
+                # its own run, of which only the later one could be stopped.
+                async with run_start_locks.setdefault(session_id, asyncio.Lock()):
+                    sessions = shared_state['task_sessions']
+                    _gc_task_sessions(sessions)
 
-                # If there's already a running task for this session, abort it
-                # so the new task can take over.
-                existing = sessions.get(session_id)
-                if existing and existing.is_active():
-                    agent.abort()
+                    # If there's already a running task for this session, abort it
+                    # so the new task can take over.
+                    existing = sessions.get(session_id)
+                    # An edited message: the conversation goes back to it.
+                    # Refused before anything is touched when it cannot.
+                    rewind_turn = None
+                    if data.get("rewind_to"):
+                        refused = None
+                        if (existing and existing.is_active()
+                                or not await agent.session_at_rest(session_id)):
+                            refused = "Stop the running task before editing a message."
+                        else:
+                            # Done here and not in the run, which may wait for
+                            # another conversation's and be stopped before it
+                            # begins: the pages are about to cut their threads.
+                            rewind_turn = agent.rewind(data["rewind_to"], session_id)
+                            if rewind_turn is None:
+                                refused = REWIND_UNAVAILABLE
+                        if refused:
+                            await sender.send_json({"type": "rewind_refused", "message": refused})
+                            continue
+                        await asyncio.to_thread(
+                            _drop_progress_cards_since_sync, session_id, rewind_turn["sent_at"],
+                        )
+                    if existing and existing.is_active():
+                        # ``run_task``: only this session's own run is replaced.
+                        # It may be queued behind another conversation's run, or
+                        # may not have started yet (two messages back to back).
+                        agent.abort(run_task=existing.task)
+                        try:
+                            await existing.task
+                        except Exception:
+                            pass
+
+                    # Clear the prior terminal snapshot before publishing the
+                    # replacement session. A crash after this point cannot revive
+                    # the previous task's result as if it belonged to the new run.
+                    await _clear_terminal_session(session_id)
+
+                    # Fresh session for this task — replaces any prior buffer
+                    sess = _TaskSession(
+                        session_id,
+                        next_seq=(existing._next_seq if existing is not None else 1),
+                        stream_id=(existing.stream_id if existing is not None else None),
+                    )
+                    if existing is not None:
+                        # Everyone watching this conversation keeps watching it:
+                        # a second tab or another device must see the run that
+                        # this socket starts, or it keeps an out-of-date thread
+                        # and later saves it over this one. The set itself is
+                        # handed over, so a socket that still holds the replaced
+                        # object leaves the right set when it goes.
+                        sess.subscribers = existing.subscribers
+                    sessions[session_id] = sess
+                    # Detach this WS from any prior session it was watching
+                    if active_session and active_session is not sess:
+                        active_session.subscribers.discard(sender)
+                    active_session = sess
+                    sess.subscribers.add(sender)
+
+                    # Echo the user's prompt as the very first buffered event
+                    # so a reconnecting client (refresh, sleep+resume, new
+                    # device) can rebuild the user-side bubble from replay.
+                    # Without this, only assistant-side events are buffered
+                    # and a refresh after a long task that completed offline
+                    # leaves nothing in the chat history list.
+                    # What this run really uses (the request's choice, else the
+                    # server defaults).
+                    sess.run_model = run_choice.effective_model
+                    sess.run_reasoning_effort = run_choice.effective_reasoning_effort
+                    turn_id = uuid.uuid4().hex
+                    await sess.broadcast({
+                        "type": "task_started",
+                        "task": task,
+                        "turn_id": turn_id,
+                        "started_at": time.time(),
+                        "model": sess.run_model,
+                        "reasoning_effort": sess.run_reasoning_effort,
+                        # Every page that shows the conversation cuts it there.
+                        **({"rewound": {
+                            **rewind_turn, "message_at": data.get("message_at"),
+                        }} if rewind_turn else {}),
+                    })
+
+                    # Send status (also seeds the buffer so a reconnecting client
+                    # gets the same 'task started' indicator)
+                    await sess.broadcast({
+                        "type": "status",
+                        "message": "Starting task execution",
+                    })
+                    # Set the ContextVars so the ask_human tool and widgets reach
+                    # the user through the task session. asyncio.create_task
+                    # copies the current context, so the spawned task inherits
+                    # these values without polluting other tasks / channels.
+                    # Run task in background so we can still receive messages
+                    ask_human_token = ask_human_input_fn_var.set(sess.ask_human)
+                    widget_token = widget_input_fn_var.set(sess.request_widget)
                     try:
-                        await existing.task
-                    except Exception:
-                        pass
-
-                # Clear the prior terminal snapshot before publishing the
-                # replacement session. A crash after this point cannot revive
-                # the previous task's result as if it belonged to the new run.
-                await _clear_terminal_session(session_id)
-
-                # Fresh session for this task — replaces any prior buffer
-                sess = _TaskSession(
-                    session_id,
-                    next_seq=(existing._next_seq if existing is not None else 1),
-                    stream_id=(existing.stream_id if existing is not None else None),
-                )
-                sessions[session_id] = sess
-                # Detach this WS from any prior session it was watching
-                if active_session and active_session is not sess:
-                    active_session.subscribers.discard(sender)
-                active_session = sess
-                sess.subscribers.add(sender)
-
-                # Echo the user's prompt as the very first buffered event
-                # so a reconnecting client (refresh, sleep+resume, new
-                # device) can rebuild the user-side bubble from replay.
-                # Without this, only assistant-side events are buffered
-                # and a refresh after a long task that completed offline
-                # leaves nothing in the chat history list.
-                await sess.broadcast({
-                    "type": "task_started",
-                    "task": task,
-                    "started_at": time.time(),
-                })
-
-                # Send status (also seeds the buffer so a reconnecting client
-                # gets the same 'task started' indicator)
-                await sess.broadcast({
-                    "type": "status",
-                    "message": "Starting task execution",
-                })
-                # Set the ContextVar so the ask_human tool routes through
-                # the WebSocket.  asyncio.create_task copies the current
-                # context, so the spawned task inherits this value without
-                # polluting other tasks / channels.
-                ask_human_input_fn_var.set(ws_ask_human_input_fn)
-
-                # Run task in background so we can still receive messages
-                widget_token = widget_input_fn_var.set(sess.request_widget)
-                try:
-                    sess.task = asyncio.create_task(run_agent_task(sess, task, task_images))
-                finally:
-                    widget_input_fn_var.reset(widget_token)
+                        sess.task = asyncio.create_task(
+                            run_agent_task(
+                                sess, task, task_images, run_choice, context_choice,
+                                turn_id,
+                            )
+                        )
+                    finally:
+                        widget_input_fn_var.reset(widget_token)
+                        ask_human_input_fn_var.reset(ask_human_token)
 
         except Exception as e:
             # Distinguish "client just closed the connection" (normal:
@@ -3139,6 +3564,7 @@ def create_app(
             # Detach from the session but DO NOT cancel the task — a refreshed
             # tab or a re-opened laptop should be able to call back in via
             # `subscribe` and pick up exactly where it left off.
+            watched_session()
             if active_session is not None:
                 active_session.subscribers.discard(sender)
                 if active_session.is_active():

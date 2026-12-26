@@ -15,6 +15,11 @@
 !frontend/*.css
 !frontend/*.svg
 !frontend/assets/*.png
+!frontend/vendor/*.js
+!frontend/vendor/*.md
+!frontend/vendor/*.txt
+!frontend/vendor/fonts/*.woff2
+!frontend/vendor/fonts/*.txt
 !skills/**/*.md
 !skills/**/*.py
 !skills/**/templates/*.json

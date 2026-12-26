@@ -108,7 +108,8 @@ def select(page, title):
 def delete(page, title):
     item = page.locator(".history-item").filter(has=page.get_by_text(title, exact=True))
     item.hover()
-    item.locator(".history-item-delete").click()
+    item.locator(".history-item-more").click()
+    page.locator("#historyMenu [data-action=delete]").click()
     page.get_by_role("button", name="Delete permanently", exact=True).click()
     expect(page.get_by_role("dialog")).to_have_count(0)
     expect(page.locator(".history-item-title").filter(has_text=title)).to_have_count(0)
@@ -198,6 +199,22 @@ def test_tabs_keep_independent_selections_including_empty_chat(chat_app):
     )
     expect(second.locator(".history-item.active")).to_have_count(0)
     expect(second.locator("#messagesContainer .message")).to_have_count(0)
+
+
+def test_new_chat_leaves_the_server_context_alone(chat_app):
+    # Each conversation has its own session, and with it its own context on the
+    # server. Asking the server to clear "the" context on New chat emptied the
+    # one of the conversation being left.
+    page = open_chat(chat_app)
+    send(page, "First conversation")
+    chat_app.requests.clear()
+    new_chat(page)
+    send(page, "Second conversation")
+    select(page, "First conversation")
+    send(page, "Back in the first one")
+    assert not any(path == "/context/clear" for _, path, _ in chat_app.requests)
+    first, second, again = (task["session_id"] for task in chat_app.tasks)
+    assert first != second and again == first
 
 
 def test_deletion_syncs_without_clearing_other_server_context(chat_app):
@@ -317,7 +334,8 @@ def test_confirmation_preserves_conversations_created_in_another_tab(chat_app):
         has=first.get_by_text("Older conversation", exact=True)
     )
     item.hover()
-    item.locator(".history-item-delete").click()
+    item.locator(".history-item-more").click()
+    first.locator("#historyMenu [data-action=delete]").click()
     expect(first.get_by_role("dialog")).to_be_visible()
     new_chat(second)
     send(second, "Created during confirmation")

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import copy
 import json
 import math
 import os
@@ -19,6 +20,12 @@ from copanion.utils.azure_auth import token_scope_for_endpoint
 from openai import AsyncOpenAI, OpenAI, AsyncAzureOpenAI, AzureOpenAI, Timeout
 
 from copanion.llm.base import CachePolicy, LLMClient
+from copanion.llm.model_selection import (
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    current_reasoning_effort_override,
+    known_token_limits,
+)
 from copanion.core.exceptions import ContentFilterError, ContextLengthExceededError, LLMError, VisionNotSupportedError
 from copanion.utils.config import get_settings
 
@@ -522,6 +529,24 @@ def _is_reasoning_effort_value_error(err_str: str, effort: str) -> bool:
     )
 
 
+_REJECTED_PARAMETER = re.compile(
+    r"\b(?:unsupported|unknown|unrecognized|unexpected) (?:request )?(?:parameter|argument)\b"
+    r"|\bunsupported value\b",
+    re.IGNORECASE,
+)
+
+
+def _is_parameter_rejection(exc: Exception) -> bool:
+    """True when the provider says it rejected a parameter of the request.
+
+    Such a request fails the same way on every attempt. Some gateways pass an
+    upstream 400 on with a 5xx status, where it looks like a transient server
+    error; recognising it lets the caller adjust the request at once instead
+    of waiting out the retry backoff first.
+    """
+    return bool(_temperature_error_kind(exc)) or bool(_REJECTED_PARAMETER.search(str(exc)))
+
+
 def _provider_error_param(exc: Exception) -> str:
     """Extract the rejected request parameter from common SDK error shapes."""
     param = getattr(exc, "param", None)
@@ -842,14 +867,7 @@ class OpenAIClient(LLMClient):
         self.max_context_tokens = max_context_tokens
         self.max_output_tokens = max_output_tokens
         self.default_temperature = settings.agent_temperature if default_temperature is None else default_temperature
-        endpoint_key = _endpoint_capability_key(
-            self.base_url,
-            self.model,
-        )
-        self._reasoning_capability_key = (
-            f"{endpoint_key}|api_type={self.api_type}"
-            f"|api_version={self.azure_api_version}"
-        )
+        self._reasoning_capability_key = self._capability_key_for(self.model)
         self._supports_custom_temperature = (
             self._reasoning_capability_key
             not in _TEMPERATURE_UNSUPPORTED_ENDPOINTS
@@ -868,6 +886,53 @@ class OpenAIClient(LLMClient):
             raise LLMError(f"Invalid API_TYPE: {self.api_type}. Must be 'EntraID' or 'APIKey'")
 
         logger.debug(f"OpenAI client initialized with model: {self.model}, api_type: {self.api_type}")
+
+    def _capability_key_for(self, model: str) -> str:
+        """Credential-free endpoint + model key for runtime capability probes."""
+        endpoint_key = _endpoint_capability_key(self.base_url, model)
+        return (
+            f"{endpoint_key}|api_type={self.api_type}"
+            f"|api_version={self.azure_api_version}"
+        )
+
+    def for_model(
+        self,
+        model: str,
+        *,
+        max_context_tokens: Optional[int] = None,
+        max_output_tokens: Optional[int] = None,
+    ) -> "OpenAIClient":
+        """Return a view of this client that targets another model.
+
+        The view shares the endpoint, credentials, SDK clients and usage
+        callbacks. Only what depends on the model differs: the model id, the
+        token limits and the capability keys behind the reasoning-effort and
+        temperature probes.
+        """
+        view = copy.copy(self)
+        view.model = model
+        settings = get_settings()
+        known_context, known_output = known_token_limits(
+            model,
+            int(getattr(settings, "llm_max_context_tokens", 0) or 0),
+            int(getattr(settings, "llm_max_output_tokens", 0) or 0),
+        )
+        view.max_context_tokens = (
+            max_context_tokens or known_context or DEFAULT_MAX_CONTEXT_TOKENS
+        )
+        view.max_output_tokens = (
+            max_output_tokens or known_output or DEFAULT_MAX_OUTPUT_TOKENS
+        )
+        view._reasoning_capability_key = view._capability_key_for(model)
+        view._supports_custom_temperature = (
+            view._reasoning_capability_key
+            not in _TEMPERATURE_UNSUPPORTED_ENDPOINTS
+        )
+        logger.debug(
+            f"OpenAI client view for model: {model} "
+            f"(context={view.max_context_tokens}, output={view.max_output_tokens})"
+        )
+        return view
 
     def _record_usage(self, response: Any) -> None:
         """Record token usage from an API response via the on_usage callback."""
@@ -912,7 +977,10 @@ class OpenAIClient(LLMClient):
         try:
             from copanion.llm.thinking import ThinkingPolicy
 
-            thinking_policy = ThinkingPolicy.from_config(get_settings())
+            thinking_policy = ThinkingPolicy.from_config(
+                get_settings(),
+                effort=current_reasoning_effort_override(),
+            )
         except Exception:
             thinking_policy = None
         if (
@@ -1059,6 +1127,8 @@ class OpenAIClient(LLMClient):
             "reasoning" not in kwargs
             and temperature is not None
             and self._supports_custom_temperature
+            and self._reasoning_capability_key
+            not in _TEMPERATURE_UNSUPPORTED_ENDPOINTS
         ):
             kwargs["temperature"] = temperature
         if response_format:
@@ -1082,6 +1152,22 @@ class OpenAIClient(LLMClient):
                 ):
                     adjusted.add("temperature")
                     kwargs.pop("temperature", None)
+                    if temperature_error == "unsupported":
+                        # Same as the chat path: remember it, or every later
+                        # call pays for the rejection again.
+                        self._supports_custom_temperature = False
+                        _TEMPERATURE_UNSUPPORTED_ENDPOINTS.add(
+                            self._reasoning_capability_key
+                        )
+                        logger.warning(
+                            f"Model '{self.model}' rejected custom temperature; "
+                            "omitting it for subsequent calls"
+                        )
+                    else:
+                        logger.warning(
+                            f"Model '{self.model}' rejected this temperature value; "
+                            "retrying the current call without it"
+                        )
                     continue
                 if (
                     "text" not in adjusted
@@ -1139,6 +1225,10 @@ class OpenAIClient(LLMClient):
             return True
         if _is_provider_overload(exc):
             return True
+        if isinstance(exc, openai.APIStatusError) and _is_parameter_rejection(exc):
+            # A gateway may report the upstream's 400 as a 500. Retrying the
+            # same request cannot help; the caller drops the parameter.
+            return False
         if isinstance(exc, openai.InternalServerError):
             return True
         if isinstance(exc, LLMError) and str(exc).startswith(
@@ -1477,17 +1567,35 @@ class OpenAIClient(LLMClient):
                     if "reasoning_removed" in adjusted:
                         raise
                     adjusted.add("reasoning_removed")
-                    from copanion.llm.thinking import mark_model_reasoning_unsupported
+                    from copanion.llm.thinking import (
+                        mark_model_reasoning_unsupported,
+                        mark_reasoning_effort_rejected,
+                    )
 
-                    mark_model_reasoning_unsupported(self._reasoning_capability_key)
+                    # Refusing one level says nothing about the others.
+                    level_only = _is_reasoning_effort_value_error(
+                        err_str, requested_effort
+                    )
+                    if level_only:
+                        mark_reasoning_effort_rejected(
+                            self._reasoning_capability_key, requested_effort
+                        )
+                    else:
+                        mark_model_reasoning_unsupported(self._reasoning_capability_key)
                     kwargs.pop("reasoning_effort", None)
                     if isinstance(kwargs.get("extra_body"), dict):
                         kwargs["extra_body"].pop("reasoning", None)
                         if not kwargs["extra_body"]:
                             kwargs.pop("extra_body", None)
                     logger.warning(
-                        f"Model '{self.model}' rejected reasoning configuration; "
-                        "disabling it for this endpoint and retrying"
+                        f"Model '{self.model}' rejected "
+                        + (
+                            f"reasoning effort '{requested_effort}'; "
+                            "retrying without it"
+                            if level_only
+                            else "reasoning configuration; "
+                            "disabling it for this endpoint and retrying"
+                        )
                     )
                     continue
                 raise

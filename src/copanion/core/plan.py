@@ -158,6 +158,12 @@ class TaskPlan:
         self.steps.append(step)
         return step
 
+    def finished_steps(self) -> frozenset[tuple[int, str]]:
+        """Id and wording of every step that is done or skipped."""
+        return frozenset(
+            (s.id, s.description) for s in self.steps if s.status in ("done", "skipped")
+        )
+
     # ── Rendering ──────────────────────────────────────────────────────
 
     def render(self) -> str:

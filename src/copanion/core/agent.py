@@ -39,7 +39,12 @@ from copanion.core.completion.adapter import (
     ReflectionRuntime,
 )
 from copanion.core.constants import FALLBACK_TOOL_RESULT_MAX_CHARS
-from copanion.core.execution_context import ExecutionContext, UsageLedgerBinding
+from copanion.core.execution_context import (
+    AbortRequested,
+    ExecutionContext,
+    UsageLedgerBinding,
+    run_unless_aborted,
+)
 from copanion.core.failure_classifier import classify_failure
 from copanion.core.fragments import is_framework_only
 from copanion.core.gpu_resources import gpu_policy_hint, resolve_task_gpu_policy
@@ -52,6 +57,7 @@ from copanion.core.runtime.output import (
     sanitize_final_response,
 )
 from copanion.core.runtime.completion_runtime import AgentCompletionRuntime
+from copanion.core.runtime.guards import user_abort_decision
 from copanion.core.runtime.model import AgentBackboneModelRuntime
 from copanion.core.runtime.planning import AgentPlanRuntime
 from copanion.core.policy import PolicyAggregator
@@ -60,6 +66,7 @@ from copanion.core.session_runtime import (
     clear_task_time_ledger_reference,
     ensure_session,
     drop_task_workspace,
+    forget_task_workspaces_since,
     get_active_task_workspace,
     get_current_session_id,
     get_task_time_ledger_reference,
@@ -86,6 +93,7 @@ from copanion.core.exceptions import (
     ToolNotFoundError,
 )
 from copanion.llm.base import CachePolicy
+from copanion.llm.model_selection import ModelSelection, bind_model_selection
 from copanion.llm.thinking import ThinkingPolicy
 from copanion.tools.base import BaseTool
 from copanion.utils.config import get_settings
@@ -748,13 +756,16 @@ class Agent(
         self._current_plan: Optional[TaskPlan] = None # Dynamic task plan
         self._durable_plan_reconcile_pending: bool = False
         self._durable_plan_loaded_path: Optional[str] = None
+        # The plan as an earlier request left it, while this one works on it:
+        # its public form and its finished steps. Kept out of plan updates.
+        self._plan_before_run: Optional[tuple[dict, frozenset]] = None
         self._first_step_was_direct: bool = False
         self._current_run_created_at: Optional[float] = None
         # Set once a VisionNotSupportedError reveals the backbone is text-only,
         # so later image turns in this session degrade images to text up front
         # instead of each wasting a rejected native round-trip (see
         # ``_should_degrade_images_proactively``).
-        self._model_vision_unsupported: bool = False
+        self._model_vision_unsupported = False
         # Memory context retrieved at task start (ChromaDB lookup).
         # Lives outside the cacheable system prompt so that two consecutive
         # tasks within a session don't invalidate the cached prefix when
@@ -763,6 +774,11 @@ class Agent(
         self._task_memory_context: str = ""
         self._run_lock = asyncio.Lock() # Serialize concurrent run()/run_stream() calls
         self._run_lock_owner: Optional[asyncio.Task] = None
+        # Stops aimed at the run of one task that does not hold the run lock
+        # yet (see abort()): the tasks they are for and, for each task that is
+        # waiting for the lock, the future that ends its wait.
+        self._stopped_before_start: Set[asyncio.Task] = set()
+        self._run_lock_waiters: Dict[asyncio.Task, "asyncio.Future[None]"] = {}
         self._budget_policy = BudgetPolicy(max_steps=max_steps, max_reflections=2)
         self.max_reflections = self._budget_policy.max_reflections # Max self-reflection continuations per run
         # Per-task cost budget (USD). The controller resolves the ceiling via
@@ -1301,13 +1317,20 @@ Set scope:
             "Which workspace (if any) does the request continue?"
         )
         try:
-            response = await self.llm_client.call(
-                system_prompt=system_prompt,
-                messages=[{"role": "user", "content": user_msg}],
-                tools=None,
-                temperature=0.0,
-                max_tokens=240,
+            # Raced against Stop like the other model calls of a run: this one
+            # sits in the setup of every follow-up message.
+            response = await run_unless_aborted(
+                getattr(getattr(self, "_exec_ctx", None), "abort_event", None),
+                lambda: self.llm_client.call(
+                    system_prompt=system_prompt,
+                    messages=[{"role": "user", "content": user_msg}],
+                    tools=None,
+                    temperature=0.0,
+                    max_tokens=240,
+                ),
             )
+        except AbortRequested:
+            raise
         except Exception as e:
             logger.warning(f"workspace continuation judge failed: {e}")
             return None, "Continuation judge call failed", "ambiguous"
@@ -1573,25 +1596,7 @@ Set scope:
                 self._session_contexts[session_id] = self._load_session_context(session_id)
             self.context = self._session_contexts[session_id]
             self._cache_tracker = self._session_cache_trackers.get(session_id)
-            self._clear_current_plan(delete_disk=False, clear_status=False)
-            self._recent_tool_calls = []
-            self._recent_failures = []
-            self._completion_rejection_history = []
-            self._pending_steers = []
-            if self.skill_executor:
-                try:
-                    reset_live_state = getattr(
-                        self.skill_executor,
-                        "reset_live_state",
-                        None,
-                    )
-                    if callable(reset_live_state):
-                        reset_live_state()
-                except Exception:
-                    logger.debug(
-                        "set_session_id(): failed to reset skill executor on session switch",
-                        exc_info=True,
-                    )
+            self._reset_live_state()
 
         # Keep exec_ctx in sync so tools that scope by session_id (result
         # store, file_state) see the same id the agent reports. The result
@@ -1632,6 +1637,78 @@ Set scope:
             logger.info(f"Found uploaded files for session {session_id}")
         else:
             logger.info(f"No uploaded files found for session {session_id}")
+
+    def _reset_live_state(self) -> None:
+        """Drop what the agent holds outside the context about recent turns."""
+        self._clear_current_plan(delete_disk=False, clear_status=False)
+        self._recent_tool_calls = []
+        self._recent_failures = []
+        self._completion_rejection_history = []
+        self._pending_steers = []
+        if self.skill_executor:
+            try:
+                reset_live_state = getattr(self.skill_executor, "reset_live_state", None)
+                if callable(reset_live_state):
+                    reset_live_state()
+            except Exception:
+                logger.debug("failed to reset the skill executor", exc_info=True)
+
+    def session_turns(self, session_id: str) -> List[Dict[str, Any]]:
+        """The messages :meth:`rewind` can go back to in a session."""
+        session_id = sanitize_session_id(session_id)
+        # Not ``self.context``: a chat channel's run puts its own there.
+        context = self._session_contexts.get(session_id)
+        if context is None and self._persist_context:
+            from copanion.core.context_store import ContextSnapshotStore
+
+            # Read only: the session is not opened here.
+            context = ContextSnapshotStore(self._context_file_base, session_id).load()
+        return context.turns() if context is not None else []
+
+    def rewind(self, turn_id: str, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Take a session (the current one by default) back to before one of
+        its messages, and return that message as :meth:`session_turns` lists it.
+
+        The message and what followed it leave the context. Files stay as they
+        are, but the next task does not continue in a workspace of the dropped
+        turns. Returns ``None``, changing nothing, when the context no longer
+        holds the message. The session must not be running.
+        """
+        session_id = sanitize_session_id(session_id or self._session_id)
+        turn = next((t for t in self.session_turns(session_id) if t["id"] == turn_id), None)
+        if turn is None:
+            return None
+        if session_id not in self._session_contexts:
+            self._session_contexts[session_id] = self._load_session_context(session_id)
+        context = self._session_contexts[session_id]
+        if not context.rewind(turn_id):
+            return None
+        self._session_cache_trackers.pop(session_id, None)
+        if context is self.context:
+            self._reset_live_state()
+            self._cache_tracker = None
+        file_base = self._plan_file_base_path()
+        if file_base:
+            try:
+                forget_task_workspaces_since(file_base, session_id, turn["sent_at"])
+            except (OSError, ValueError):
+                logger.warning("rewind: could not update the session's workspaces", exc_info=True)
+        # Taken from the session's list again when the next task starts.
+        context.set_environment_state("active_workspace", None)
+        if self._persist_context:
+            context.checkpoint()
+        logger.info(f"Rewound {session_id} to before {turn_id}")
+        return turn
+
+    async def session_at_rest(self, session_id: str, timeout: float = 5.0) -> bool:
+        """Wait for a run that has just ended to let go of a session's context."""
+        context = self._session_contexts.get(sanitize_session_id(session_id))
+        deadline = time.monotonic() + timeout
+        while context is self.context and self._run_lock.locked():
+            if time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return True
 
     def _materialize_session_for_task(self) -> None:
         """Create and touch session state when real task execution begins."""
@@ -2097,18 +2174,49 @@ Set scope:
         )
         return child
 
-    def abort(self) -> None:
+    def abort(self, run_task: Optional[asyncio.Task] = None) -> None:
         """Signal the agent to abort the current task.
 
-        Sets both the legacy bool flag (checked in the main loop at step
-        boundaries) and the asyncio.Event on ``_exec_ctx`` (raced by the
-        parallel tool orchestrator to cancel in-flight calls).
+        Sets both the legacy bool flag (checked by run setup and by the main
+        loop at its checkpoints) and the asyncio.Event on ``_exec_ctx`` (raced
+        by the parallel tool orchestrator and by in-flight model calls so the
+        wait is abandoned promptly).
+
+        ``run_task`` names the asyncio task that drives the run this Stop is
+        aimed at. The server passes the session's task, because one agent
+        serves every conversation and their runs take turns on the run lock.
+        If that task holds the lock, this is a plain ``abort()``. If it does
+        not, the run in progress (another conversation's, if there is one) is
+        left alone and the Stop is kept for that task only: ``_run_scope``
+        ends its run as aborted, at once when it is queued for the lock,
+        otherwise as soon as it starts (a Stop sent right behind the message
+        is handled before the task had its first slice). Callers that stop
+        whatever is running leave ``run_task`` out.
         """
+        if run_task is not None and self._run_lock_owner is not run_task:
+            self._keep_stop_for(run_task)
+            return
+        self._signal_abort()
+
+    def _signal_abort(self) -> None:
+        """Raise the abort flag and event for the run that holds the run lock."""
         self._abort_flag = True
         try:
             self._exec_ctx.abort_event.set()
         except Exception: # defensive  - never let abort() raise
             logger.exception("abort(): failed to set exec_ctx.abort_event")
+
+    def _keep_stop_for(self, run_task: asyncio.Task) -> None:
+        """Keep a Stop for ``run_task``'s run and end its wait for the run lock."""
+        if run_task.done():
+            return
+        if run_task not in self._stopped_before_start:
+            self._stopped_before_start.add(run_task)
+            # Forgotten with the task, in case the task never starts a run.
+            run_task.add_done_callback(self._stopped_before_start.discard)
+        waiter = self._run_lock_waiters.get(run_task)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
 
     def steer(self, message: str, *, source: str = "user") -> Dict[str, Any]:
         """Queue live human input for the active task.
@@ -2251,7 +2359,11 @@ Set scope:
             logger.debug("Browser reset skipped: navigate tool not found or has no browser_context")
 
     def reset_abort(self) -> None:
-        """Reset the abort flag. Called before starting a new task."""
+        """Reset the abort flag. Called when a new run starts (``_run_scope``).
+
+        Stops kept for other tasks (``abort(run_task=...)``) stay: they are
+        for runs that have not started.
+        """
         self._abort_flag = False
         try:
             self._exec_ctx.abort_event.clear()
@@ -2591,7 +2703,9 @@ Use the FULL PATH shown above when calling read_file."""
             if response.get("_usage_accounted"):
                 return
             from copanion.core.budget import cost_of_usage
-            model = str(getattr(self.llm_client, "model", "") or "")
+            model = str(
+                response.get("_model") or getattr(self.llm_client, "model", "") or ""
+            )
             usage = response.get("usage") or {}
             cost = cost_of_usage(usage, model=model)
             meter = getattr(getattr(self, "_exec_ctx", None), "budget", None)
@@ -3904,6 +4018,7 @@ Use the FULL PATH shown above when calling read_file."""
             history = prefix + [(idx, msg) for idx, msg in history if idx not in prefix_indices]
 
         messages = []
+        current_model = getattr(getattr(self, "llm_client", None), "model", None)
         for idx, msg in history:
             meta = getattr(msg, "metadata", {}) or {}
             if (meta.get("source") == "dynamic_context_frame"
@@ -3940,11 +4055,20 @@ Use the FULL PATH shown above when calling read_file."""
                     }
                     for i, tc in enumerate(tool_calls_data)
                 ]
-                if "reasoning_details" in msg.metadata:
+                # Provider reasoning payloads (encrypted items, signatures)
+                # are only valid for the model that produced them, so a turn
+                # recorded under another model is replayed without them.
+                produced_by = msg.metadata.get("reasoning_model")
+                replay_reasoning = (
+                    not produced_by
+                    or not isinstance(current_model, str)
+                    or produced_by == current_model
+                )
+                if replay_reasoning and "reasoning_details" in msg.metadata:
                     message_dict["reasoning_details"] = msg.metadata[
                         "reasoning_details"
                     ]
-                if "reasoning" in msg.metadata:
+                if replay_reasoning and "reasoning" in msg.metadata:
                     message_dict["reasoning"] = msg.metadata["reasoning"]
             if msg.role == MessageRole.TOOL and "tool_call_id" in msg.metadata:
                 message_dict["tool_call_id"] = msg.metadata["tool_call_id"]
@@ -4710,6 +4834,29 @@ Use the FULL PATH shown above when calling read_file."""
             mode = "auto"
         return mode if mode in {"auto", "native", "text"} else "auto"
 
+    @property
+    def _model_vision_unsupported(self) -> bool:
+        """Whether the model in use is known to reject native image input.
+
+        Tracked per model: a text-only verdict for one model must not make a
+        vision-capable model selected for another run lose its images.
+        """
+        return self._vision_model_key() in self.__dict__.get(
+            "_vision_unsupported_models", ()
+        )
+
+    @_model_vision_unsupported.setter
+    def _model_vision_unsupported(self, value: bool) -> None:
+        models = self.__dict__.setdefault("_vision_unsupported_models", set())
+        if value:
+            models.add(self._vision_model_key())
+        else:
+            models.discard(self._vision_model_key())
+
+    def _vision_model_key(self) -> str:
+        model = getattr(getattr(self, "llm_client", None), "model", None)
+        return model if isinstance(model, str) else ""
+
     def _should_degrade_images_proactively(self) -> bool:
         """Whether to fold images to text BEFORE the model call.
 
@@ -5053,6 +5200,13 @@ Use the FULL PATH shown above when calling read_file."""
                     f"Workspace: {resolved_path} (source={source})  - {rationale}"
                 )
                 return
+            except AbortRequested:
+                # Stop was pressed while the continuation judge was deciding.
+                # Without its verdict neither reusing a workspace nor reserving
+                # a new one is right, so the binding stays as it was; setup
+                # ends the run at its next checkpoint.
+                logger.info("Workspace resolution stopped by user abort")
+                return
             except Exception as e:
                 logger.warning(f"session workspace allocation failed; falling back: {e}")
 
@@ -5209,6 +5363,8 @@ Use the FULL PATH shown above when calling read_file."""
         session_id: Optional[str] = None,
         publish_current_session: bool = False,
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> str:
         """Run agent on a task and return the final response text.
 
@@ -5225,6 +5381,11 @@ Use the FULL PATH shown above when calling read_file."""
                 enables multi-session support (one Context per channel chat).
             images: Optional image attachments (paths / URLs / ``ImageInput``)
                 merged with any images carried by ``task``.
+            model: Model for this run only (main loop, sub-agents and every
+                other model call the run makes). ``None`` keeps the default.
+            reasoning_effort: Reasoning effort for this run only
+                (``disabled|low|medium|high|xhigh|adaptive``). ``None`` keeps
+                the configured ``agent_reasoning_effort``.
 
         Returns:
             Final result text.
@@ -5243,6 +5404,8 @@ Use the FULL PATH shown above when calling read_file."""
             session_id=session_id,
             publish_current_session=publish_current_session,
             on_tool_event=on_tool_event,
+            model=model,
+            reasoning_effort=reasoning_effort,
         ):
             event_type = event.get("type")
             if event_type == "final_result":
@@ -5267,6 +5430,11 @@ Use the FULL PATH shown above when calling read_file."""
         session_id: Optional[str] = None,
         publish_current_session: bool = False,
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        context_window: Optional[int] = None,
+        compact_at: Optional[int] = None,
+        turn_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Run agent on a task with streaming output.
 
@@ -5274,6 +5442,14 @@ Use the FULL PATH shown above when calling read_file."""
             task: User task description (string or structured multimodal input).
             context: Optional external Context for multi-session support.
             images: Optional image attachments merged with ``task``.
+            model: Model for this run only; ``None`` keeps the default.
+            reasoning_effort: Reasoning effort for this run only; ``None``
+                keeps the configured default.
+            context_window: Size of the context window for this run, used only
+                when the size of its model is not known.
+            compact_at: Tokens at which this run summarizes older messages;
+                ``None`` keeps the configured limits.
+            turn_id: Names this message for :meth:`rewind` later.
 
         Yields:
             Events during execution:
@@ -5298,6 +5474,11 @@ Use the FULL PATH shown above when calling read_file."""
             session_id=session_id,
             publish_current_session=publish_current_session,
             on_tool_event=on_tool_event,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            context_window=context_window,
+            compact_at=compact_at,
+            turn_id=turn_id,
         ):
             yield event
 
@@ -5310,20 +5491,44 @@ Use the FULL PATH shown above when calling read_file."""
         session_id: Optional[str] = None,
         publish_current_session: bool = False,
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        context_window: Optional[int] = None,
+        compact_at: Optional[int] = None,
+        turn_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        async with self._run_scope():
+        selection = ModelSelection(
+            model=model or None,
+            reasoning_effort=reasoning_effort or None,
+            context_window=context_window or None,
+            compact_at=compact_at or None,
+        )
+        async with self._run_scope() as started:
+            if started is False:
+                yield self._stopped_before_start_event()
+                return
             if session_id:
                 self.set_session_id(
                     session_id,
                     publish_current=publish_current_session,
                     updated_by="agent-run",
                 )
+            self._turn_id = turn_id
             self._materialize_session_for_task()
             previous_emitter = self._exec_ctx.on_tool_event
             if on_tool_event is not None:
                 self._exec_ctx.on_tool_event = on_tool_event
             try:
-                async for event in self.run_events(task, context, images=images):
+                events = self.run_events(task, context, images=images).__aiter__()
+                while True:
+                    # The selection is task-local state: bound while the run
+                    # executes and released while the caller holds an event,
+                    # so it never outlives the run or leaks to the consumer.
+                    with bind_model_selection(selection):
+                        try:
+                            event = await events.__anext__()
+                        except StopAsyncIteration:
+                            break
                     yield event
             finally:
                 if on_tool_event is not None:
@@ -5352,7 +5557,11 @@ Use the FULL PATH shown above when calling read_file."""
         """
         text, image_inputs = normalize_input(task, images)
         already_scoped = self._run_lock_owner is asyncio.current_task()
-        async with self._run_scope():
+        async with self._run_scope() as started:
+            if started is False:
+                # Not a run of this agent, so observers are not told either.
+                yield self._stopped_before_start_event()
+                return
             previous_emitter = None
             if not already_scoped:
                 if session_id:
@@ -5386,19 +5595,103 @@ Use the FULL PATH shown above when calling read_file."""
 
     @asynccontextmanager
     async def _run_scope(self):
-        """Serialize runs while allowing one task to delegate through overrides."""
+        """Serialize runs while allowing one task to delegate through overrides.
+
+        Yields ``False``, holding nothing, when a Stop aimed at this task's
+        run (``abort(run_task=...)``) found it queued behind another run. The
+        agent is busy with that run, so the caller reports this one as aborted
+        without touching the agent.
+        """
         task = asyncio.current_task()
         if task is not None and self._run_lock_owner is task:
-            yield
+            yield True
             return
 
-        await self._run_lock.acquire()
+        if not await self._acquire_run_lock(task):
+            yield False
+            return
         self._run_lock_owner = task
+        # A Stop belongs to the run that was active when it was pressed, so
+        # clear any stale request here: at the very start of a run, before
+        # this run awaits anything. The reset used to sit at the end of setup,
+        # which silently wiped a Stop pressed while the workspace was being
+        # resolved or the first-step planner was running. Resetting up front
+        # keeps such a Stop pending for the loop to honour, while a Stop aimed
+        # at the previous run (e.g. the server pre-empting it for a new
+        # message) still cannot leak into this one.
+        self.reset_abort()
+        # The one Stop that must survive the reset is the one kept for this
+        # very run before it began (``abort(run_task=...)``, e.g. sent right
+        # behind the message). Setup finds it at its first checkpoint and the
+        # run ends as aborted.
+        if task in self._stopped_before_start:
+            self._stopped_before_start.discard(task)
+            self._signal_abort()
         try:
-            yield
+            yield True
         finally:
             self._run_lock_owner = None
             self._run_lock.release()
+
+    async def _acquire_run_lock(self, task: Optional[asyncio.Task]) -> bool:
+        """Take the run lock for ``task``; ``False`` if a Stop for it came first.
+
+        A run queued behind another one can only be stopped while it waits
+        here, so the wait is raced against the Stop kept for its task. A wait
+        that is given up (Stop, or the task being cancelled) never keeps the
+        lock, and never disturbs the run that holds it.
+        """
+        lock = self._run_lock
+        waiters = self._run_lock_waiters
+        if task is None or not (lock.locked() or waiters):
+            # Free, so this does not suspend (or there is no task to stop).
+            await lock.acquire()
+            return True
+        if task in self._stopped_before_start:
+            # Stopped before it even began to wait.
+            self._stopped_before_start.discard(task)
+            return False
+
+        stop: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+        acquiring = asyncio.ensure_future(lock.acquire())
+        waiters[task] = stop
+        acquired = False
+        try:
+            await asyncio.wait({acquiring, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if acquiring.done():
+                # Also when the Stop arrived in the same moment: the lock is
+                # ours, so the run starts and ends at its first checkpoint.
+                acquired = acquiring.result()
+        finally:
+            waiters.pop(task, None)
+            if not acquired:
+                self._give_up_run_lock(acquiring)
+        if not acquired:
+            self._stopped_before_start.discard(task)
+        return acquired
+
+    def _give_up_run_lock(self, acquiring: "asyncio.Future[bool]") -> None:
+        """Abandon a wait for the run lock without leaving the lock held."""
+
+        def release_if_acquired(done: "asyncio.Future[bool]") -> None:
+            # The lock was handed over just before the wait was given up.
+            if not done.cancelled() and done.exception() is None:
+                self._run_lock.release()
+
+        acquiring.cancel()
+        acquiring.add_done_callback(release_if_acquired)
+
+    @staticmethod
+    def _stopped_before_start_event() -> Dict[str, Any]:
+        """The terminal event of a run that was stopped while still queued."""
+        return {
+            "type": "aborted",
+            "message": user_abort_decision().message,
+            "step": 0,
+            "tool_calls": 0,
+            "success": False,
+            "reason": "aborted",
+        }
 
     def register_event_observer(
         self, observer: "Callable[[Dict[str, Any]], None] | Any"

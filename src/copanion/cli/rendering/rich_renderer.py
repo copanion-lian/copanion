@@ -1452,6 +1452,14 @@ class RichRenderer:
         style = "bold red" if is_error else "green"
         self.console.print(Text(sanitize_cli_text(text), style=style))
 
+    def render_question(self, question: str) -> None:
+        """A question the running turn waits on; the next line typed answers it."""
+        self._erase_ephemeral()
+        self.console.print(Text("\nCopanion needs your answer", style="bold cyan"))
+        self.console.print(_CLIMarkdown(sanitize_cli_text(question)))
+        self.console.print()
+        self._redraw_ephemeral("waiting for your answer", "type it below and press Enter")
+
     def render_history_message(self, role: str, content: str) -> None:
         self._erase_ephemeral()
         self.console.print(Text(f"\n{'You' if role == 'user' else 'Copanion'}",

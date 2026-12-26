@@ -5,6 +5,8 @@ const state = {
     iaiWidgetHosts: new Map(),
     isStreaming: false,
     waitingForHumanInput: false,  // True when ask_human is waiting for user response
+    pendingQuestionId: '',  // The question the reply box answers (server's question_id)
+    stopRequested: false,         // Stop was pressed and the run has not ended yet
     ws: null,
     wsReconnectAttempts: 0,
     maxReconnectAttempts: 100,        // raised — laptop sleep + reopen should always recover
@@ -29,19 +31,35 @@ const state = {
     // their click was received even when the new socket also fails to
     // open (expired auth, server down, etc.).
     wsReattachFailures: 0,
-    stepsPanelVisible: true,
+    // The right panel (the open files) starts closed.
+    stepsPanelVisible: false,
+    // When the current task started (ms), for the "Working for 12s" label.
+    turnStartedAt: null,
+    turnModel: null,              // {model, effort} the running task reported
+    // Last text shown on the live status line; reused when the live turn is
+    // re-created below a message that arrived mid-task.
+    lastStatus: '',
     canvasWorkspacePath: '',  // relative path under FILE_BASE_PATH
+    // The folder was named by the server as the task's own, and nothing the
+    // task made has been seen in it yet.
+    canvasRootAnnounced: false,
+    // The folder restoreTurnFiles opened as its conversation came on screen,
+    // until the call that opens it a moment later has come by.
+    canvasReopened: '',
     canvasViewerFile: null,   // currently viewed file path
     canvasViewerRaw: '',      // raw content of viewed file
-    // Set of directory paths the user has explicitly collapsed (or that
-    // were auto-collapsed because they were too big on first render).
-    // Persists across refreshCanvas re-renders (which fire on every
-    // write_file event) so the user's expand/collapse choices stick.
-    canvasCollapsedDirs: new Set(),
-    // Track which directories we've already auto-collapsed on first
-    // sight so subsequent re-renders don't keep collapsing them after
-    // the user has manually expanded.
-    canvasAutoCollapsedSeen: new Set(),
+    // Files Copanion wrote during the running turn, and the file listing
+    // from before it started. Together they say which files to offer under
+    // the reply.
+    turnFiles: new Map(),
+    turnTreeBefore: null,
+    turnTreeRoot: '',
+    // When the task of that turn began, by the server's clock (seconds); 0
+    // while that is not known.
+    turnSince: 0,
+    // This page knows how the turn began (it sent the task, or it found the
+    // notes above in the browser's storage) and keeps the notes there.
+    turnHeld: false,
     // Editor state (Phase 1+2)
     editorMode: 'view',       // 'view' | 'edit'
     editorDirty: false,       // unsaved changes exist
@@ -50,14 +68,13 @@ const state = {
     editorInstance: null,      // CodeMirror EditorView instance
     editorFileType: '',        // file extension for syntax highlighting
     editorEditable: false,     // whether file type supports editing
-    currentStepId: 0,
-    lastThinkingStepId: null,
-    lastThinkingContent: null,
     currentPlan: null,
     currentTurnStep: null,
+    // Calls that were still running when the live turn was split to let a
+    // message in; the bubble that continues the turn takes them over.
+    carriedCalls: null,
     subagentProgress: new Map(),
-    subagentProgressTruncated: false,
-    theme: localStorage.getItem('theme') || 'dark',
+    theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
     conversationHistory: [],
     currentConversationId: null,
     uploadedFiles: [],  // Track uploaded files for current session
@@ -68,6 +85,9 @@ const state = {
     // session id rather than a fresh one. Reset to false by clearConversation
     // (new chat) and by sendMessage after the first send in this slot.
     viewingHistory: false,
+    // How far into the server's event stream the thread on screen goes:
+    // {sessionId, streamId, seq}. See "What this tab has taken in" below.
+    seen: null,
     displayName: null  // User display name from gateway
 };
 
@@ -109,22 +129,37 @@ function getOrCreateSessionId() {
 // this, every tab-switch back to a completed task would re-render the
 // final assistant bubble (image, etc.), producing duplicates.
 function sendSubscribe() {
+    window.Activity?.refresh();
     if (!state.sessionId) return;
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    const cursor = seenCursor();
     try {
         state.ws.send(JSON.stringify({
             type: 'subscribe',
             session_id: state.sessionId,
-            last_seen_seq: getLastSeenSeq(state.sessionId),
-            stream_id: getSeenStreamId(state.sessionId),
+            last_seen_seq: cursor.seq,
+            stream_id: cursor.streamId,
         }));
     } catch (e) {
         console.warn('subscribe send failed:', e);
     }
 }
 
-// Per-session replay cursors survive refresh as {sessionId: {streamId, seq}}.
-// Legacy numeric cursors are reset when the server supplies its stream identity.
+// ---- What this tab has taken in ----
+//
+// Every event of a conversation carries a number (`seq`) in the server's
+// stream for it. The page keeps the highest number it has applied to the
+// thread on screen and asks the server only for what comes after it.
+//
+// That number describes one copy of the conversation: the thread on screen
+// in this tab, and the copy this tab saves in the browser, which records it
+// (`seen`). It used to live apart from both, in one map shared by every tab
+// that each event moved at once. A second tab then loaded a saved copy that
+// could be two seconds old, asked the server to carry on from the newest
+// event the first tab had seen, and never got the events in between.
+//
+// The shared map is still read for conversations saved before the number
+// was kept with them.
 const _SEEN_SEQ_KEY = 'copanion.lastSeenSeq';
 
 function _loadSeenSeqMap() {
@@ -140,35 +175,59 @@ function _saveSeenSeqMap(map) {
     try { localStorage.setItem(_SEEN_SEQ_KEY, JSON.stringify(map)); } catch (_) {}
 }
 
-function getLastSeenSeq(sessionId) {
-    if (!sessionId) return 0;
-    const cursor = _loadSeenSeqMap()[sessionId];
-    return typeof cursor === 'number' ? cursor : (cursor?.seq || 0);
+// The cursor a saved conversation carries, or the one the shared map has for
+// its session when it carries none.
+function cursorFrom(sessionId, saved) {
+    let cursor = saved && typeof saved === 'object' ? saved : null;
+    if (!cursor && sessionId) {
+        const legacy = _loadSeenSeqMap()[sessionId];
+        cursor = typeof legacy === 'number' ? {seq: legacy} : (legacy || null);
+    }
+    const seq = Number(cursor && cursor.seq);
+    return {
+        sessionId: sessionId || null,
+        streamId: (cursor && cursor.streamId) || null,
+        seq: seq > 0 ? seq : 0,
+    };
 }
 
-function getSeenStreamId(sessionId) {
-    return _loadSeenSeqMap()[sessionId]?.streamId || null;
+// The cursor of the conversation on screen.
+function seenCursor() {
+    if (!state.seen || state.seen.sessionId !== (state.sessionId || null)) {
+        state.seen = cursorFrom(state.sessionId, null);
+    }
+    return state.seen;
 }
 
+// The server names the stream it is sending. A different one (the server
+// restarted without this conversation's numbering) starts from nothing.
 function rememberSeenStream(sessionId, streamId) {
-    if (!sessionId || !streamId) return;
-    const map = _loadSeenSeqMap();
-    if (map[sessionId]?.streamId !== streamId) {
-        map[sessionId] = {streamId, seq: 0};
-        _saveSeenSeqMap(map);
+    if (!sessionId || !streamId || sessionId !== state.sessionId) return;
+    const cursor = seenCursor();
+    if (cursor.streamId !== streamId) {
+        cursor.streamId = streamId;
+        cursor.seq = 0;
     }
 }
 
-function bumpLastSeenSeq(sessionId, seq, streamId) {
-    if (!sessionId || typeof seq !== 'number') return;
-    if (streamId) rememberSeenStream(sessionId, streamId);
-    const map = _loadSeenSeqMap();
-    const cursor = map[sessionId];
-    const previousSeq = typeof cursor === 'number' ? cursor : (cursor?.seq || 0);
-    if (previousSeq < seq) {
-        map[sessionId] = cursor?.streamId ? {...cursor, seq} : seq;
-        _saveSeenSeqMap(map);
-    }
+// Count an event of the conversation on screen. False when the thread
+// already contains it: the same event can reach a tab twice (live and again
+// in a replay), and a copy adopted from another tab may be ahead of what
+// this tab's socket has delivered so far.
+function takeEvent(data) {
+    rememberSeenStream(data.session_id, data.stream_id);
+    const cursor = seenCursor();
+    if (data.seq <= cursor.seq) return false;
+    cursor.seq = data.seq;
+    scheduleLiveTurnSave();
+    return true;
+}
+
+// True when a saved copy goes further into the same stream than `mine`.
+function cursorAhead(saved, mine) {
+    if (!saved || !saved.streamId || !mine) return false;
+    if (mine.streamId && mine.streamId !== saved.streamId) return false;
+    return Number(saved.seq) > mine.seq;
 }
 
 // DOM Elements
@@ -179,13 +238,22 @@ const inputHint = document.getElementById('inputHint');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
 const toolsCount = document.getElementById('toolsCount');
-const stepsContainer = document.getElementById('stepsContainer');
 const stepsStatus = document.getElementById('stepsStatus');
 const toggleStepsBtn = document.getElementById('toggleStepsBtn');
 const rightPanel = document.getElementById('rightPanel');
 const historyList = document.getElementById('historyList');
 const uploadedFilesTags = document.getElementById('uploadedFilesTags');
 const dragOverlay = document.getElementById('dragOverlay');
+
+// The start screen (greeting, centred composer) lasts only while the thread is
+// empty. Whatever adds the first item ends it here: a sent message, but also a
+// report card or a replayed turn that arrives on its own. Left in place, the
+// greeting would keep the page in its centred layout, where the thread cannot
+// scroll and the composer is pushed out of the window.
+new MutationObserver(() => {
+    const welcome = messagesContainer.querySelector(':scope > .welcome-message');
+    if (welcome && messagesContainer.children.length > 1) welcome.remove();
+}).observe(messagesContainer, {childList: true});
 
 // Initialize application
 document.addEventListener('DOMContentLoaded', () => {
@@ -205,13 +273,46 @@ document.addEventListener('DOMContentLoaded', () => {
         console.log('Session ID:', state.sessionId);
     }
 
+    window.Activity?.attach({
+        sessionId: () => state.sessionId,
+        threadEl: messagesContainer,
+        thread: runsInThread,
+        hidePanel: () => { if (state.stepsPanelVisible) setRightPanelVisible(false); },
+        openFile: (path, listed) => {
+            if (listed) window.Preview?.open(path);
+            else window.Preview?.openToolPath(path);
+        },
+        conversationTitle: sessionId => {
+            // A subagent's own session is named after its parent's.
+            const found = (state.conversationHistory || []).find(
+                c => c && c.sessionId && (sessionId === c.sessionId || sessionId.startsWith(c.sessionId + '.sub')));
+            return found ? found.title : '';
+        },
+        notify: showNotification,
+    });
     connectWebSocket();
     setupEventListeners();
+    ensureThreadFollowing();
     autoResizeTextarea();
 
     // Initialize file upload features
     setupDragAndDrop();
     setupFilesDrawerDismiss();
+    setupPopupKeys();
+
+    // The file tabs in the side panel (preview.js) call back for the things
+    // this file owns: the panel, the editor and the saved conversation.
+    if (window.Preview) {
+        window.Preview.attach({
+            reveal: revealRightPanel,
+            hide: () => setRightPanelVisible(false),
+            canLeave: leavePreviewedFile,
+            isEditing: () => state.editorMode === 'edit',
+            onShow: onPreviewShown,
+            onChange: persistPreviewTabs,
+            notify: showNotification,
+        });
+    }
 
     // On refresh, the persisted ``state.sessionId`` may already have
     // attachments associated with it on the server (uploaded in a prior
@@ -250,7 +351,7 @@ async function fetchUserInfo() {
             // Update welcome greeting if present
             const welcomeGreeting = document.getElementById('welcomeGreeting');
             if (welcomeGreeting && state.displayName) {
-                welcomeGreeting.textContent = `Hi, ${state.displayName}!`;
+                welcomeGreeting.textContent = `Hi, ${state.displayName}`;
             }
         }
     } catch (e) {
@@ -258,11 +359,18 @@ async function fetchUserInfo() {
     }
 }
 
-// Initialize theme from localStorage
+// Initialize theme: the saved choice, else the system setting. The inline
+// script in index.html applies the same rule before first paint.
 function initTheme() {
-    const savedTheme = localStorage.getItem('theme') || 'dark';
-    state.theme = savedTheme;
-    document.documentElement.setAttribute('data-theme', savedTheme);
+    let saved = null;
+    try { saved = localStorage.getItem('theme'); } catch (_) {}
+    let theme = saved === 'light' || saved === 'dark' ? saved : null;
+    if (!theme) {
+        theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+            ? 'dark' : 'light';
+    }
+    state.theme = theme;
+    document.documentElement.setAttribute('data-theme', theme);
     updateThemeToggleIcon();
 }
 
@@ -270,12 +378,22 @@ function initTheme() {
 function toggleTheme() {
     state.theme = state.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', state.theme);
-    localStorage.setItem('theme', state.theme);
+    try { localStorage.setItem('theme', state.theme); } catch (_) {}
     updateThemeToggleIcon();
     for (const host of [...state.progressWidgetHosts.values(), ...state.iaiWidgetHosts.values()]) {
         host.frame.contentWindow?.postMessage({
             type: 'iai_widget_theme', theme: state.theme
         }, '*');
+    }
+    // An open editor was built for the other theme: build it again around
+    // the same text.
+    if (state.editorInstance) {
+        const text = state.editorInstance.state.doc.toString();
+        const dirty = state.editorDirty;
+        destroyEditor();
+        state.editorInstance = createEditor(text, state.editorFileType);
+        state.editorDirty = dirty;
+        updateDirtyIndicator();
     }
 }
 
@@ -283,7 +401,9 @@ function toggleTheme() {
 function updateThemeToggleIcon() {
     const themeToggle = document.getElementById('themeToggle');
     if (themeToggle) {
-        themeToggle.title = state.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+        const label = state.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+        themeToggle.title = label;
+        themeToggle.setAttribute('aria-label', label);
     }
 }
 
@@ -314,19 +434,65 @@ function loadConversationHistory() {
 }
 
 // Apply only the changed record to the latest history, never a tab's stale list.
-function saveConversationHistory(conversation = null, deletedId = null) {
-    const history = readConversationHistory().filter(c => c.id !== deletedId);
+//
+// The thread of a conversation (its messages, the log of a turn that is
+// still running) is saved together with the number of events it contains
+// (`seen`), and by saveCurrentConversation() alone: it passes `thread`.
+// Whatever else writes a conversation notes one detail on it (its workspace,
+// the files open beside it), on a record this tab has held since it last
+// read or saved the history. The thread in that record may be behind the
+// saved one, so the saved thread stays.
+function saveConversationHistory(conversation = null, deletedId = null, latest = null, {thread = false} = {}) {
+    const history = (latest || readConversationHistory()).filter(c => c.id !== deletedId);
     if (conversation && !isSessionDeleted(conversation.sessionId)) {
         const index = history.findIndex(c => c.id === conversation.id);
         if (index < 0) history.unshift(conversation);
-        else history[index] = conversation;
+        else if (thread) history[index] = conversation;
+        else history[index] = {...conversation, ...savedThread(history[index])};
     }
     state.conversationHistory = history.slice(0, 50);
-    try {
-        localStorage.setItem('conversationHistory', JSON.stringify(state.conversationHistory));
-    } catch (e) {
-        console.error('Failed to save conversation history:', e);
+    writeConversationHistory(state.conversationHistory, conversation ? conversation.id : null);
+}
+
+// The part of a saved conversation that is its thread.
+function savedThread(saved) {
+    const {title, customTitle, messages, liveTurn, seen, updatedAt} = saved;
+    return {title, customTitle, messages, liveTurn, seen, updatedAt};
+}
+
+// Saved conversations carry the work log of each turn. If the browser's
+// storage is full, keep every conversation and drop the logs: first from the
+// conversations that are not being saved right now, then from all of them.
+function writeConversationHistory(history, keepLogsFor) {
+    const shapes = [
+        list => list,
+        list => list.map(conv => conv.id === keepLogsFor ? conv : stripWorkLogs(conv)),
+        list => list.map(stripWorkLogs),
+    ];
+    let lastError = null;
+    for (const shape of shapes) {
+        try {
+            localStorage.setItem('conversationHistory', JSON.stringify(shape(history)));
+            return true;
+        } catch (e) {
+            lastError = e;
+        }
     }
+    console.error('Failed to save conversation history:', lastError);
+    return false;
+}
+
+function stripWorkLogs(conv) {
+    if (!conv || !Array.isArray(conv.messages)) return conv;
+    const messages = conv.messages
+        .filter(message => !(message && message.segment))
+        .map(message => {
+            if (!message || !message.timeline) return message;
+            const {timeline, workedMs, outcome, ...rest} = message;
+            return rest;
+        });
+    const {liveTurn, ...rest} = conv;
+    return {...rest, messages};
 }
 
 function leaveDeletedConversation() {
@@ -334,7 +500,7 @@ function leaveDeletedConversation() {
     state.currentConversationId = null;
     state.isStreaming = false;
     setActionButtonSend();
-    clearConversation({clearContext: false});
+    clearConversation();
 }
 
 window.addEventListener('storage', event => {
@@ -342,7 +508,52 @@ window.addEventListener('storage', event => {
             && !event.key?.startsWith(DELETED_SESSION_PREFIX))) return;
     loadConversationHistory();
     if (isSessionDeleted(state.sessionId)) leaveDeletedConversation();
+    else if (event.key === 'conversationHistory') considerSavedCopy();
 });
+
+// ---- The same conversation open in more than one tab ----
+//
+// Each tab holds its own copy of the thread and saves it whole. The server
+// sends every tab that watches the conversation the same events, so the
+// copies normally agree. They stop agreeing when a tab misses events for
+// longer than the server keeps them (it keeps the current task's only): a
+// connection that was down while another tab had an exchange. Such a tab
+// must not go on from what it has, or its next save would wipe out that
+// exchange. The copy saved in the browser records how far it goes (`seen`);
+// one that goes further than this tab's thread is taken over, and never
+// overwritten.
+
+// The newest saved copy of the conversation on screen, if it goes further
+// into the event stream than the thread here.
+function newerSavedCopy() {
+    if (!state.sessionId) return null;
+    const saved = readConversationHistory().find(c => c.sessionId === state.sessionId);
+    return saved && cursorAhead(saved.seen, seenCursor()) ? saved : null;
+}
+
+// Redraw the thread from that copy and follow the conversation from there.
+function adoptSavedCopy(saved) {
+    state.conversationHistory = readConversationHistory();
+    const viewingHistory = state.viewingHistory;
+    state.currentConversationId = saved.id;
+    loadConversation(saved.id, {adopt: true});
+    state.viewingHistory = viewingHistory;
+}
+
+// Another tab saved the conversation that is on screen here. While this tab
+// is following a run it receives the same events itself. At rest, a copy
+// that is still ahead after a moment holds something this tab did not get.
+let _adoptTimer = null;
+function considerSavedCopy() {
+    if (_adoptTimer || !newerSavedCopy()) return;
+    _adoptTimer = setTimeout(() => {
+        _adoptTimer = null;
+        if (state.isStreaming || state.waitingForHumanInput
+                || document.querySelector('.message.assistant.streaming')) return;
+        const saved = newerSavedCopy();
+        if (saved) adoptSavedCopy(saved);
+    }, 600);
+}
 
 // Generate a unique conversation ID
 function generateConversationId() {
@@ -357,35 +568,86 @@ function getConversationTitle(messages) {
         // Truncate to first 40 characters
         return text.length > 40 ? text.substring(0, 40) + '...' : text;
     }
-    return 'New Conversation';
+    return 'New conversation';
 }
 
 // Save current conversation to history
 function saveCurrentConversation() {
     if (state.messages.length === 0 || isSessionDeleted(state.sessionId)) return;
-    
-    const existing = state.conversationHistory.find(c => c.id === state.currentConversationId);
+
+    const history = readConversationHistory();
+    // One conversation per session: a tab that showed this session before it
+    // had a saved copy joins the copy another tab has made since.
+    const existing = history.find(c => c.id === state.currentConversationId)
+        || (state.currentConversationId ? null : history.find(c => c.sessionId === state.sessionId));
+    const cursor = seenCursor();
+    // Another tab's copy goes further than this thread does: it stays. This
+    // tab is about to catch up (the same events are on their way to it) and
+    // saves again then.
+    if (existing && cursorAhead(existing.seen, cursor)) return;
     const now = new Date().toISOString();
     const conversation = {
         ...existing,
-        id: state.currentConversationId || generateConversationId(),
-        title: getConversationTitle(state.messages),
-        messages: [...state.messages],
+        id: state.currentConversationId || existing?.id || generateConversationId(),
+        title: existing?.customTitle || getConversationTitle(state.messages),
+        // The messages as they are now, each one copied. What happens to a
+        // message later (the server's echo of it arrives, files are attached
+        // to it) reaches the saved conversation with the next save and the
+        // count of events that goes with it, not before.
+        messages: state.messages.map(message => ({...message})),
         createdAt: existing?.createdAt || now,
         updatedAt: now,
         // Keep the session that owns this conversation's uploads and workspace.
         sessionId: state.sessionId,
-        workspacePath: state.canvasWorkspacePath || ''
+        workspacePath: state.canvasWorkspacePath || '',
+        contextUsage: window.ContextMeter?.current() || undefined,
+        // Work log of the turn that is still running, so a refresh mid-task
+        // can rebuild it (the server only replays events it has not sent yet).
+        liveTurn: liveTurnSnapshot() || undefined,
+        // How far into the server's event stream this copy goes. Whoever
+        // loads it (this tab after a refresh, another tab) asks the server
+        // for the events after that.
+        seen: {streamId: cursor.streamId, seq: cursor.seq}
     };
     state.currentConversationId = conversation.id;
-    saveConversationHistory(conversation);
+    saveConversationHistory(conversation, null, history, {thread: true});
+    _savedSeen = {sessionId: cursor.sessionId, streamId: cursor.streamId, seq: cursor.seq};
     renderHistoryList();
 }
 
-// Load a conversation from history
-function loadConversation(conversationId) {
+// The live turn's log changes with every tool call; saving the whole history
+// on each event would be wasteful, so batch the writes.
+let _liveTurnSaveTimer = null;
+let _savedSeen = null;   // the cursor the saved copy carries: {sessionId, streamId, seq}
+function scheduleLiveTurnSave() {
+    if (_liveTurnSaveTimer) return;
+    _liveTurnSaveTimer = setTimeout(() => {
+        _liveTurnSaveTimer = null;
+        persistLiveTurn();
+    }, 2000);
+}
+
+// Save when the saved copy is behind the thread: the running turn has
+// logged more, or events were applied that the copy does not count yet
+// (they would be sent again after a refresh).
+function persistLiveTurn() {
+    if (state.messages.length === 0) return;
+    const cursor = seenCursor();
+    const counted = _savedSeen && _savedSeen.sessionId === cursor.sessionId
+        && _savedSeen.streamId === cursor.streamId && _savedSeen.seq === cursor.seq;
+    if (currentLiveTurn() || !counted) saveCurrentConversation();
+}
+
+// The thread and the number of events it contains are saved together, a
+// moment after they change: write them before leaving.
+window.addEventListener('pagehide', persistLiveTurn);
+
+// Load a conversation from history. `adopt` redraws the conversation that is
+// already on screen from a newer saved copy and leaves the panel as it is.
+function loadConversation(conversationId, options = {}) {
     const conversation = state.conversationHistory.find(c => c.id === conversationId);
     if (!conversation || isSessionDeleted(conversation.sessionId)) return;
+    if (!options.adopt && !leaveConversationFiles()) return;
     
     // Bug fix #2: Save current conversation before switching to another
     if (state.messages.length > 0 && state.currentConversationId !== conversationId) {
@@ -393,12 +655,19 @@ function loadConversation(conversationId) {
     }
     
     state.currentConversationId = conversationId;
-    state.messages = orderProgressDetails([...conversation.messages]);
+    // The thread goes on from copies of the saved messages: the saved
+    // conversation stays as it was saved, event count included.
+    state.messages = orderProgressDetails(conversation.messages.map(message => ({...message})));
 
     // Keep refresh, uploads and WebSocket subscriptions on the selected session.
     state.sessionId = conversation.sessionId || conversationId;
     rememberSessionId(state.sessionId);
+    // The thread is drawn from this copy; the server continues it from the
+    // event this copy ends with.
+    state.seen = cursorFrom(state.sessionId, conversation.seen);
+    _savedSeen = conversation.seen ? {...state.seen} : null;
     state.viewingHistory = true;
+    window.ContextMeter?.show(conversation.contextUsage);
     loadUploadedFiles();  // Load files for this session
 
     // Tell the server we are now watching this session. If the loaded
@@ -407,7 +676,11 @@ function loadConversation(conversationId) {
     // session we were subscribed to before. Crucial when the user opens a
     // history tab while another tab's task is still running — without
     // this, that task's events would render into the wrong tab.
+    // A question the conversation being left was waiting on stays open on
+    // the server; this box no longer answers it.
     state.isStreaming = false;
+    state.waitingForHumanInput = false;
+    messageInput.placeholder = PLACEHOLDER.idle;
     setActionButtonSend();
     sendSubscribe();
     
@@ -415,46 +688,48 @@ function loadConversation(conversationId) {
     clearProgressWidgetHosts();
     messagesContainer.innerHTML = '';
     state.messages.forEach(msg => {
-        const messageEl = createMessageElement(msg.role, msg.content, false, msg.timestamp);
-        if (msg.reportReference) appendReportReference(messageEl, msg.reportReference);
-        if (msg.role === 'assistant' && isGeneratedProgressCard(msg.progressCard)) {
-            const progressId = String(msg.progressCard.id || '');
-            if (progressId) {
-                messageEl.dataset.progressId = progressId;
-                messageEl.classList.add('progress-message');
-                renderProgressCard(messageEl, msg.progressCard);
-            }
-        }
-        if (msg.iaiWidget) renderIaiWidget(messageEl, msg);
-        messagesContainer.appendChild(messageEl);
+        messagesContainer.appendChild(renderStoredMessage(msg));
     });
-    
-    // Close right panel if open, then re-open at the workspace this
-    // historical conversation last used (if any). Without restoring the
-    // canvas root, the file panel shows up empty and the user has no way
-    // to discover where the agent's deliverables landed.
+    // A turn that was still running when this conversation was last saved:
+    // rebuild its work log so the events the server replays next continue it.
+    state.turnStartedAt = null;
+    state.lastStatus = '';
+    state.carriedCalls = null;
+    restoreLiveTurn(conversation.liveTurn);
+
+    // Show the workspace this conversation last used (if any). Without it
+    // the user has no way to discover where the agent's deliverables landed.
+    // The panel itself stays as the user left it.
     const savedWsPath = conversation.workspacePath || '';
-    if (state.canvasWorkspacePath && state.canvasWorkspacePath !== savedWsPath) {
-        state.canvasWorkspacePath = '';
-    }
-    if (savedWsPath) {
-        // Defer until after the messages re-render so the right panel
-        // animates in cleanly.
-        setTimeout(() => openCanvas(savedWsPath), 50);
+    if (options.adopt) {
+        // Same conversation: the panel, a file being edited in it and what
+        // was noted about the files of the turn in flight all stay.
+        if (savedWsPath && savedWsPath !== state.canvasWorkspacePath) {
+            setTimeout(() => openCanvas(savedWsPath, {quiet: true}), 50);
+        }
+    } else {
+        // File tabs belong to a conversation: drop the previous one's.
+        if (state.editorMode === 'edit') leaveEditMode();
+        const openFiles = conversation.preview;
+        if (savedWsPath) {
+            if (state.canvasWorkspacePath && state.canvasWorkspacePath !== savedWsPath) {
+                state.canvasWorkspacePath = '';
+            }
+            // Defer until after the messages re-render.
+            setTimeout(() => openCanvas(savedWsPath, {quiet: true}), 50);
+            window.Preview?.reset();
+        } else {
+            closeCanvas();
+        }
+        // Bring back the files this conversation had open.
+        window.Preview?.restore(openFiles);
+        if (!window.Preview?.activePath()) setRightPanelVisible(false);
+        // What was noted about the files of its turn in flight, if it has one.
+        restoreTurnFiles(savedWsPath);
     }
 
-    // Clear steps panel when loading history
-    stepsContainer.innerHTML = `
-        <div class="steps-empty">
-            <div class="steps-empty-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-            </div>
-            <p>This is a historical conversation.</p>
-            <p class="steps-empty-hint">Steps are not saved in history.</p>
-        </div>
-    `;
     updateStepsStatus('idle', 'History');
-    
+
     renderHistoryList();
     scrollToBottom(true);
 }
@@ -525,6 +800,78 @@ function confirmSessionDeletion(conv) {
     });
 }
 
+// The ⋯ menu of a conversation: one menu for the whole list.
+let _historyMenuFor = null;
+let _renamingConversation = false;
+
+function openHistoryMenu(conversationId, event) {
+    event.stopPropagation();
+    const menu = document.getElementById('historyMenu');
+    _historyMenuFor = conversationId;
+    menu.showPopover();
+    const button = event.currentTarget.getBoundingClientRect();
+    const {offsetWidth: width, offsetHeight: height} = menu;
+    const below = button.bottom + 4;
+    menu.style.left = `${Math.max(8, button.right - width)}px`;
+    menu.style.top = `${below + height > innerHeight - 8 ? button.top - height - 4 : below}px`;
+}
+
+function pickHistoryMenu(action) {
+    document.getElementById('historyMenu').hidePopover();
+    if (action === 'rename') renameConversation(_historyMenuFor);
+    else deleteConversation(_historyMenuFor);
+}
+
+// Rename in place. An empty name goes back to the first message's text.
+function renameConversation(conversationId) {
+    const conv = state.conversationHistory.find(c => c.id === conversationId);
+    const item = historyList.querySelector(`.history-item[data-id="${conversationId}"]`);
+    if (!conv || !item) return;
+    const input = document.createElement('input');
+    input.className = 'history-item-input';
+    input.value = conv.title || '';
+    input.maxLength = 120;
+    input.setAttribute('aria-label', 'Conversation name');
+    input.addEventListener('click', event => event.stopPropagation());
+    let done = false;
+    const finish = save => {
+        if (done) return;
+        done = true;
+        _renamingConversation = false;
+        const name = input.value.trim();
+        if (save && name !== conv.title) setConversationTitle(conversationId, name);
+        // Only the field is replaced. The press that ended the edit may be on
+        // another conversation, whose click a new list would swallow.
+        const title = state.conversationHistory.find(c => c.id === conversationId)?.title || conv.title;
+        label.textContent = label.title = title;
+        input.replaceWith(label);
+        historyList._renderedHtml = null;
+        updateChatTitle();
+    };
+    input.addEventListener('keydown', event => {
+        event.stopPropagation();
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Enter') finish(true);
+        else if (event.key === 'Escape') finish(false);
+    });
+    input.addEventListener('blur', () => finish(true));
+    const label = item.querySelector('.history-item-title');
+    label.replaceWith(input);
+    _renamingConversation = true;
+    input.focus();
+    input.select();
+}
+
+function setConversationTitle(conversationId, name) {
+    state.conversationHistory = readConversationHistory().map(conv => {
+        if (conv.id !== conversationId) return conv;
+        const {customTitle, ...rest} = conv;
+        return name ? {...rest, customTitle: name, title: name}
+            : {...rest, title: getConversationTitle(conv.messages || [])};
+    });
+    writeConversationHistory(state.conversationHistory, conversationId);
+}
+
 async function deleteConversation(conversationId, event) {
     // Stop the click from propagating to the parent (which would load the conversation)
     if (event) {
@@ -558,27 +905,85 @@ async function deleteConversation(conversationId, event) {
     renderHistoryList();
 }
 
+// Draw one saved message, including what was attached to it: the folded work
+// log of its turn, a report reference, a progress card or a steering widget.
+function renderStoredMessage(msg) {
+    const messageEl = createMessageElement(msg.role, msg.content, false, msg.timestamp);
+    if (msg.role === 'assistant') {
+        if (msg.segment) messageEl.classList.add('turn-segment');
+        if (msg.error) {
+            markMessage(messageEl, 'error');
+            messageBody(messageEl).textContent = msg.content || '';
+        }
+        if (msg.askHuman) markMessage(messageEl, 'ask');
+        if (msg.model) applyModelLabel(messageEl, {model: msg.model, effort: msg.effort});
+        if (Array.isArray(msg.timeline) && msg.timeline.length && window.Transcript) {
+            window.Transcript.renderStatic(messageEl, msg);
+        }
+    }
+    if (msg.role === 'user' && !msg.steer && !msg.steeringId && !msg.answersQuestion) window.MessageEdit?.offer(messageEl);
+    if (msg.reportReference) appendReportReference(messageEl, msg.reportReference);
+    if (msg.role === 'assistant' && isGeneratedProgressCard(msg.progressCard)) {
+        const progressId = String(msg.progressCard.id || '');
+        if (progressId) {
+            messageEl.dataset.progressId = progressId;
+            messageEl.classList.add('progress-message');
+            renderProgressCard(messageEl, msg.progressCard);
+        }
+    }
+    if (msg.iaiWidget) renderIaiWidget(messageEl, msg);
+    if (msg.role === 'assistant' && Array.isArray(msg.files) && msg.files.length && window.Preview) {
+        messageBody(messageEl)?.after(window.Preview.chips(msg.files));
+    }
+    return messageEl;
+}
+
+function restoreLiveTurn(snapshot) {
+    if (!snapshot || !window.Transcript || !Array.isArray(snapshot.entries)) return;
+    if (!snapshot.entries.length && !snapshot.held) return;
+    const el = createMessageElement('assistant', '', true);
+    messagesContainer.appendChild(el);
+    window.Transcript.restore(el, snapshot);
+    state.turnStartedAt = snapshot.startedAt || null;
+    setStreamingStatusText(el, 'Reconnecting…');
+}
+
+const HISTORY_MORE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></svg>';
+
 // Render the history list in the sidebar
 function renderHistoryList() {
-    if (!historyList) return;
-    
+    if (!historyList || _renamingConversation) return;
+    let html;
     if (state.conversationHistory.length === 0) {
-        historyList.innerHTML = '<div class="history-empty">No conversation history</div>';
-        return;
+        html = '<div class="history-empty">No conversations yet</div>';
+    } else {
+        html = state.conversationHistory.map(conv => {
+            const isActive = conv.id === state.currentConversationId;
+            const title = escapeHtml(conv.title || 'Untitled conversation');
+            return `<div class="history-item${isActive ? ' active' : ''}" data-id="${conv.id}" onclick="loadConversation('${conv.id}')">`
+                + `<span class="history-item-title" title="${title}">${title}</span>`
+                + `<button class="history-item-more" type="button" onclick="openHistoryMenu('${conv.id}', event)" title="More" aria-label="More actions for ${title}">${HISTORY_MORE_ICON}</button>`
+                + `</div>`;
+        }).join('');
     }
-    
-    historyList.innerHTML = state.conversationHistory.map(conv => {
-        const isActive = conv.id === state.currentConversationId;
-        return `
-            <div class="history-item ${isActive ? 'active' : ''}" onclick="loadConversation('${conv.id}')">
-                <span class="history-item-icon">💬</span>
-                <span class="history-item-title" title="${escapeHtml(conv.title)}">${escapeHtml(conv.title)}</span>
-                <button class="history-item-delete" onclick="deleteConversation('${conv.id}', event)" title="Delete conversation">
-                    🗑️
-                </button>
-            </div>
-        `;
-    }).join('');
+    // Saves happen often while a task runs; leave the list alone (and any
+    // hover or focus in it) when nothing in it changed.
+    if (historyList._renderedHtml !== html) {
+        historyList.innerHTML = html;
+        historyList._renderedHtml = html;
+    }
+    updateChatTitle();
+}
+
+// The header shows the title of the conversation on screen.
+function updateChatTitle() {
+    const titleEl = document.getElementById('chatTitle');
+    if (!titleEl) return;
+    const conv = state.conversationHistory.find(c => c.id === state.currentConversationId);
+    const title = (conv && conv.title)
+        || (state.messages.length ? getConversationTitle(state.messages) : 'New conversation');
+    titleEl.textContent = title;
+    titleEl.title = title;
 }
 
 // Helper function to escape HTML
@@ -604,59 +1009,305 @@ function setupEventListeners() {
 
     // Auto-resize textarea
     messageInput.addEventListener('input', autoResizeTextarea);
+    window.addEventListener('resize', autoResizeTextarea);
 }
 
-// Toggle right panel visibility (unified Steps + Canvas)
+// What each run in the thread did and which files came of it, for the
+// Activity panel.
+function runsInThread() {
+    return [...messagesContainer.querySelectorAll(':scope > .message.assistant')].map(el => {
+        const turn = window.Transcript.turnFor(el);
+        const live = el.classList.contains('streaming') && window.Preview && state.turnTreeBefore;
+        return {
+            entries: turn ? turn.entries : [],
+            files: live ? window.Preview.changedSince(state.turnTreeBefore, [...state.turnFiles.keys()])
+                : [...el.querySelectorAll(':scope > .message-files [data-open-file]')].map(chip => chip.dataset.openFile),
+        };
+    });
+}
+
+// Show or hide the right panel, which holds the open files.
+function setRightPanelVisible(visible) {
+    state.stepsPanelVisible = !!visible;
+    rightPanel.classList.toggle('hidden', !visible);
+    if (visible) window.Activity?.giveWay();
+    if (!toggleStepsBtn) return;
+    toggleStepsBtn.title = visible ? 'Hide side panel' : 'Show side panel';
+    toggleStepsBtn.setAttribute('aria-pressed', String(!!visible));
+}
+
 function toggleRightPanel() {
-    state.stepsPanelVisible = !state.stepsPanelVisible;
-    rightPanel.classList.toggle('hidden', !state.stepsPanelVisible);
-    const label = toggleStepsBtn.querySelector('span');
-    if (label) label.textContent = state.stepsPanelVisible ? 'Hide Panel' : 'Show Panel';
+    setRightPanelVisible(!state.stepsPanelVisible);
 }
 
 // Legacy alias
 function toggleStepsPanel() { toggleRightPanel(); }
 
+// Opening a file is asking for the panel.
+function revealRightPanel() {
+    if (!state.stepsPanelVisible) setRightPanelVisible(true);
+}
+
+// preview.js started or stopped showing a file: keep the editor's idea of
+// "the current file" in step with the tab in front.
+function onPreviewShown(info) {
+    state.canvasViewerFile = info ? info.path : null;
+    state.canvasViewerRaw = info ? info.content : '';
+    state.editorBaseMtime = info ? info.modified : null;
+    state.editorFileType = info ? info.ext : '';
+    state.editorEditable = !!(info && info.editable);
+    const toggleBtn = document.getElementById('editorToggleBtn');
+    if (toggleBtn) toggleBtn.style.display = state.editorEditable ? '' : 'none';
+}
+
+// Asked by preview.js before another tab takes the pane.
+function leavePreviewedFile() {
+    if (state.editorMode !== 'edit') return true;
+    if (state.editorDirty && !confirm('You have unsaved changes. Discard them?')) return false;
+    leaveEditMode();
+    return true;
+}
+
+// Asked before another conversation, or a new one, takes the place of the one
+// on screen. A conversation that was deleted is left without a question:
+// there is nothing to stay on.
+function leaveConversationFiles() {
+    if (!state.messages.length || isSessionDeleted(state.sessionId)) return true;
+    return leavePreviewedFile();
+}
+
+// A reload or a closed tab would drop unsaved edits without a word, so the
+// browser asks first. The listener is there only while there is something to
+// lose: a page that always has one is never kept for back/forward.
+function warnBeforeUnload(event) {
+    event.preventDefault();
+    event.returnValue = '';
+}
+
+function syncUnloadWarning() {
+    if (state.editorDirty) window.addEventListener('beforeunload', warnBeforeUnload);
+    else window.removeEventListener('beforeunload', warnBeforeUnload);
+}
+
+// Remember which files are open with the conversation, so coming back to it
+// brings them back.
+function persistPreviewTabs(snapshot) {
+    if (!state.currentConversationId) return;
+    const conv = state.conversationHistory.find(c => c.id === state.currentConversationId);
+    if (!conv) return;
+    conv.preview = snapshot;
+    saveConversationHistory(conv);
+}
+
+// ── Files a turn produced ──
+function beginTurnFiles() {
+    state.turnFiles = new Map();
+    state.turnTreeBefore = window.Preview ? window.Preview.treeSnapshot() : null;
+    state.turnTreeRoot = state.canvasWorkspacePath || '';
+    state.turnSince = 0;
+    state.turnHeld = true;
+    pruneKeptTurnFiles();
+    keepTurnFiles();
+}
+
+// The server says when a task began: as it starts, or in the replay of what
+// the page missed. If the notes are about an earlier task, this one was sent
+// from another page: they start over, and are that page's to keep.
+function noteTurnStarted(data) {
+    const since = Number(data && data.started_at);
+    if (!(since > 0) || since === state.turnSince) return;
+    if (state.turnSince) {
+        state.turnFiles = new Map();
+        state.turnTreeBefore = null;
+        state.turnTreeRoot = '';
+        state.turnHeld = false;
+    }
+    state.turnSince = since;
+    keepTurnFiles();
+}
+
+// What the workspace held before the turn's work, brought up to a listing of
+// the folder now on show. A turn that began before the folder was known takes
+// the first listing it gets. When the panel has moved to a wider folder, what
+// turns up outside the old folder counts as having been there already. Both
+// times `listing` leaves out the files changed since the task began, when
+// that moment is known: the turn may well have made them.
+function mergedBaseline(before, oldRoot, root, listing) {
+    if (!before) return listing;
+    if (oldRoot !== root) {
+        for (const [path, stamp] of listing) {
+            const inOldFolder = !!oldRoot && path.startsWith(oldRoot + '/');
+            if (!inOldFolder && !before.has(path)) before.set(path, stamp);
+        }
+    }
+    return before;
+}
+
+// Each listing that arrives during a turn.
+function noteTurnBaseline(root) {
+    if (!state.isStreaming || !window.Preview) return;
+    const listing = window.Preview.treeSnapshot(state.turnSince);
+    if (!listing) return;
+    const known = state.turnTreeBefore ? state.turnTreeBefore.size : -1;
+    const moved = state.turnTreeRoot !== root;
+    state.turnTreeBefore = mergedBaseline(state.turnTreeBefore, state.turnTreeRoot, root, listing);
+    state.turnTreeRoot = root;
+    if (moved || state.turnTreeBefore.size !== known) keepTurnFiles();
+}
+
+// The notes on the turn in flight are kept in the browser, one entry for a
+// conversation (by its session), from the moment the task is sent until its
+// reply is in. A turn that ends while another conversation is on screen, or
+// while the page is closed, then gets the same files under its reply as one
+// that was watched. Only the newest few entries stay, and a listing too long
+// to keep is left out: such a turn's files are told by when they changed.
+const TURN_FILES_PREFIX = 'copanion.turnFiles.';
+const TURN_FILES_KEPT = 5;
+const TURN_FILES_MAX_CHARS = 150000;
+
+function keepTurnFiles() {
+    if (!state.turnHeld || !state.sessionId || !window.Preview) return;
+    const notes = {
+        at: Date.now(),
+        reported: [...state.turnFiles.keys()],
+        // Tool state and Copanion's own records never count as a turn's files.
+        before: state.turnTreeBefore
+            ? [...state.turnTreeBefore].filter(([path]) => !window.Preview.isQuiet(path)) : null,
+        root: state.turnTreeRoot,
+        since: state.turnSince,
+        // The folder on show, if it is one the server named for the task and
+        // nothing the task made has been seen in it yet.
+        announced: state.canvasRootAnnounced ? state.canvasWorkspacePath : '',
+    };
+    const key = TURN_FILES_PREFIX + state.sessionId;
+    const short = JSON.stringify({...notes, before: null});
+    const full = notes.before ? JSON.stringify(notes) : short;
+    for (const text of full.length > TURN_FILES_MAX_CHARS ? [short] : [full, short]) {
+        try {
+            localStorage.setItem(key, text);
+            return;
+        } catch (_) { /* storage is full: try without the listing */ }
+    }
+    forgetTurnFiles(state.sessionId);
+}
+
+function forgetTurnFiles(sessionId) {
+    try { localStorage.removeItem(TURN_FILES_PREFIX + sessionId); } catch (_) {}
+}
+
+// Notes of turns that never came to an end here (the server restarted, the
+// conversation was deleted) would stay for good.
+function pruneKeptTurnFiles() {
+    try {
+        const kept = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key || !key.startsWith(TURN_FILES_PREFIX)) continue;
+            let at = 0;
+            try { at = Number(JSON.parse(localStorage.getItem(key)).at) || 0; } catch (_) {}
+            kept.push({key, at});
+        }
+        kept.sort((a, b) => b.at - a.at).slice(TURN_FILES_KEPT - 1)
+            .forEach(entry => localStorage.removeItem(entry.key));
+    } catch (_) {}
+}
+
+// Another conversation takes the screen (or the page has just loaded): pick
+// up the notes on its turn in flight, if it has one. `folder` is the one the
+// panel showed for it last.
+function restoreTurnFiles(folder) {
+    let notes = null;
+    try { notes = JSON.parse(localStorage.getItem(TURN_FILES_PREFIX + state.sessionId)); } catch (_) {}
+    const kept = notes && typeof notes === 'object' ? notes : null;
+    const list = value => (Array.isArray(value) ? value : []);
+    state.turnFiles = new Map(list(kept && kept.reported).map(path => [String(path), true]));
+    state.turnTreeBefore = null;
+    if (kept && Array.isArray(kept.before)) {
+        state.turnTreeBefore = new Map(kept.before
+            .filter(entry => Array.isArray(entry) && entry.length === 2)
+            .map(([path, stamp]) => [String(path), String(stamp)]));
+    }
+    state.turnTreeRoot = kept ? String(kept.root || '') : '';
+    state.turnSince = kept ? Number(kept.since) || 0 : 0;
+    state.turnHeld = !!kept;
+    // The replay that follows goes by the folder on show, as the turn did
+    // when it was watched: the folder is opened now, as what it was (one the
+    // server named, with nothing made in it yet, is left for the folder the
+    // task writes to).
+    state.canvasReopened = '';
+    if (kept && folder) {
+        openCanvas(folder, {quiet: true, announced: kept.announced === folder});
+        state.canvasReopened = folder;
+    }
+}
+
+// Once the turn in flight has made a file in the folder the server named,
+// that folder is the one its work goes to.
+function settleWorkspace() {
+    if (!state.isStreaming || !state.canvasRootAnnounced || !window.Preview) return;
+    const made = state.turnFiles.size > 0
+        || (!!state.turnTreeBefore && window.Preview.changedSince(state.turnTreeBefore, []).length > 0);
+    if (!made) return;
+    state.canvasRootAnnounced = false;
+    keepTurnFiles();
+}
+
+// Offer the files a turn produced as chips under its reply: the ones Copanion
+// wrote with its file tool, plus whatever is new or different in the
+// workspace listing (files made by the commands it ran).
+async function attachTurnFiles(messageEl, record) {
+    if (!window.Preview || !messageEl || !record) return;
+    const reported = [...state.turnFiles.keys()];
+    const notes = {before: state.turnTreeBefore, root: state.turnTreeRoot, since: state.turnSince};
+    state.turnFiles = new Map();
+    state.turnTreeBefore = null;
+    state.turnSince = 0;
+    state.turnHeld = false;
+    forgetTurnFiles(state.sessionId);
+    const conversationId = state.currentConversationId;
+    if (state.canvasWorkspacePath) await refreshCanvas();
+    if (state.currentConversationId !== conversationId || !messageEl.isConnected) return;
+    // A turn that was not watched all the way may have no listing from before
+    // its work, or one of another folder than the panel shows by now.
+    const listing = window.Preview.treeSnapshot(notes.since);
+    const before = listing
+        ? mergedBaseline(notes.before, notes.root, state.canvasWorkspacePath, listing) : notes.before;
+    const files = window.Preview.changedSince(before, reported).slice(0, 24);
+    const body = messageBody(messageEl);
+    if (!files.length || !body) return;
+    record.files = files;
+    messageEl.querySelectorAll(':scope > .message-files').forEach(node => node.remove());
+    body.after(window.Preview.chips(files));
+    saveCurrentConversation();
+    scrollToBottom();
+}
+
 // ==================== Canvas Workspace Functions ====================
 
-// Open the Canvas workspace for a given path (show panel + switch to Files tab)
-function openCanvas(workspacePath) {
+// Follow a workspace folder: its listing says which files a turn made and
+// which names in the thread are files. `quiet` marks a call that no file
+// Copanion wrote led to.
+// `announced` marks a folder the server named before anything was made in it.
+function openCanvas(workspacePath, options) {
+    const quiet = !!(options && options.quiet);
     const newPath = workspacePath || '';
-    // Reset collapsed-state memory when the root workspace itself changes.
-    // Collapsed paths from the old workspace would be meaningless under the
-    // new root and would otherwise leak across history-tab switches.
-    if (newPath !== state.canvasWorkspacePath) {
-        state.canvasCollapsedDirs = new Set();
-        state.canvasAutoCollapsedSeen = new Set();
-        state._lastCanvasFiles = null;
-        // Allow exactly one auto-switch to the Files tab on the FIRST
-        // refreshCanvas after this workspace was opened. After that, the
-        // user's tab choice is sticky — a write_file event must not steal
-        // focus away from the Steps panel (or the editor) on every save.
-        state._canvasAutoSwitchPending = true;
+    // loadConversation opens the conversation's folder a moment after the
+    // conversation. When restoreTurnFiles has opened it already, that call
+    // has nothing left to do, and by then the replay of the turn may have
+    // moved the panel to where the work went: it must not move it back. (A
+    // move to a folder around the one on show is the turn's own.)
+    if (state.canvasReopened && quiet && !(options && options.announced)) {
+        const around = state.canvasWorkspacePath.startsWith(newPath + '/');
+        if (newPath === state.canvasReopened) state.canvasReopened = '';
+        if (!around) return;
     }
+    state.canvasRootAnnounced = !!(options && options.announced);
     state.canvasWorkspacePath = newPath;
-    // Ensure panel is visible
-    if (!state.stepsPanelVisible) {
-        state.stepsPanelVisible = true;
-        rightPanel.classList.remove('hidden');
-        const label = toggleStepsBtn.querySelector('span');
-        if (label) label.textContent = 'Hide Panel';
-    }
-    // Update title
-    const titleEl = document.getElementById('canvasTitle');
-    if (titleEl) {
-        const short = workspacePath ? workspacePath.split('/').filter(Boolean).pop() : 'Garage';
-        titleEl.textContent = short;
-        titleEl.title = workspacePath;
-    }
-    // Show refresh button
-    const refreshBtn = document.getElementById('refreshCanvasBtn');
-    if (refreshBtn) refreshBtn.style.display = '';
+    keepTurnFiles();
     // Persist into the active conversation record so reopening this
     // historical conversation later restores the same workspace root.
     _persistWorkspacePathToConversation(workspacePath || '');
-    // Load file tree in background; stay on Steps tab until files appear
+    // List the folder in the background.
     refreshCanvas();
 }
 
@@ -674,262 +1325,71 @@ function _persistWorkspacePathToConversation(wsPath) {
 }
 
 // Reset the Canvas workspace/viewer state while keeping the right panel
-// available. New Chat uses this so Files/Editor never show the previous
-// conversation's workspace.
+// available. New Chat uses this so the panel never shows the previous
+// conversation's files.
 function resetCanvasState() {
     state.canvasWorkspacePath = '';
+    state.canvasRootAnnounced = false;
+    if (window.Transcript) window.Transcript.setRoot('');
     state.canvasViewerFile = null;
     state.canvasViewerRaw = '';
-    state.canvasCollapsedDirs = new Set();
-    state.canvasAutoCollapsedSeen = new Set();
-    state._lastCanvasFiles = null;
-    state._canvasAutoSwitchPending = false;
     state.editorMode = 'view';
     state.editorDirty = false;
     state.editorBaseMtime = null;
     state.editorConflict = null;
     state.editorFileType = '';
     state.editorEditable = false;
-    destroyEditor();
-    hideConflictBanner();
+    state.turnFiles = new Map();
+    state.turnTreeBefore = null;
+    state.turnSince = 0;
+    state.turnHeld = false;
+    leaveEditMode();
+    if (window.Preview) window.Preview.reset();
 }
 
-// Close the Canvas (reset workspace/viewer state, panel stays open on Steps tab)
+// Forget the workspace and close its files.
 function closeCanvas() {
     resetCanvasState();
     _persistWorkspacePathToConversation('');
-    const titleEl = document.getElementById('canvasTitle');
-    if (titleEl) {
-        titleEl.textContent = 'Garage';
-        titleEl.title = '';
-    }
-    const refreshBtn = document.getElementById('refreshCanvasBtn');
-    if (refreshBtn) refreshBtn.style.display = 'none';
-    const tree = document.getElementById('canvasFileTree');
-    if (tree) tree.innerHTML = '';
-    const empty = document.getElementById('canvasFilesEmpty');
-    if (empty) empty.style.display = 'flex';
-    const headerEl = document.getElementById('viewerHeader');
-    if (headerEl) headerEl.style.display = 'none';
-    const nameEl = document.getElementById('viewerFilename');
-    if (nameEl) nameEl.textContent = '';
-    const contentEl = document.getElementById('viewerContent');
-    if (contentEl) {
-        contentEl.innerHTML = `
-            <div class="canvas-empty">
-                <p>No file selected.</p>
-                <p class="canvas-empty-hint">Choose a file from the Files tab to preview or edit it.</p>
-            </div>
-        `;
-    }
-    const toggleBtn = document.getElementById('editorToggleBtn');
-    const saveBtn = document.getElementById('editorSaveBtn');
-    const dirtyDot = document.getElementById('editorDirtyDot');
-    if (toggleBtn) toggleBtn.style.display = 'none';
-    if (saveBtn) saveBtn.style.display = 'none';
-    if (dirtyDot) dirtyDot.style.display = 'none';
-    switchCanvasTab('steps');
 }
 
-// Refresh the file tree from the backend
+// List the folder again shortly, once for a burst of tool calls.
+let canvasRefreshTimer = null;
+function scheduleCanvasRefresh() {
+    if (canvasRefreshTimer || !state.canvasWorkspacePath) return;
+    canvasRefreshTimer = setTimeout(() => {
+        canvasRefreshTimer = null;
+        refreshCanvas();
+    }, 500);
+}
+
+// List the workspace folder again.
+let canvasListingAsked = 0;
+let canvasListingShown = 0;
 async function refreshCanvas() {
     const requestedWorkspacePath = state.canvasWorkspacePath;
     if (!requestedWorkspacePath) return;
-    const tree = document.getElementById('canvasFileTree');
-    const empty = document.getElementById('canvasFilesEmpty');
-    if (!tree) return;
+    const ticket = ++canvasListingAsked;
     try {
         const resp = await fetch(`/workspace/files?path=${encodeURIComponent(requestedWorkspacePath)}`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
-        if (state.canvasWorkspacePath !== requestedWorkspacePath) {
-            return;
-        }
-        // Cache the raw tree so toggleCanvasDir can re-render without
-        // refetching from the server on every expand/collapse click.
-        state._lastCanvasFiles = data.files || [];
-        if (data.files && data.files.length > 0) {
-            if (empty) empty.style.display = 'none';
-            tree.innerHTML = renderFileTree(data.files);
-            // Auto-switch to Files tab ONLY on the first refresh after
-            // this workspace was opened (i.e. immediately following
-            // openCanvas). Subsequent refreshes triggered by write_file
-            // / map_progress / file_changed events must NOT steal focus
-            // away from whatever tab the user last clicked — stealing
-            // focus on every save is annoying when the user is reading
-            // Steps or editing a file in the viewer.
-            if (state._canvasAutoSwitchPending) {
-                state._canvasAutoSwitchPending = false;
-                const activeTab = document.querySelector('.canvas-tab.active');
-                if (activeTab && activeTab.dataset.tab === 'steps') {
-                    switchCanvasTab('files');
-                }
-            }
-        } else {
-            if (empty) empty.style.display = 'flex';
-            tree.innerHTML = '';
+        if (state.canvasWorkspacePath !== requestedWorkspacePath) return;
+        // Two listings can cross on the way back: the newer one stands.
+        if (ticket < canvasListingShown) return;
+        canvasListingShown = ticket;
+        // The work log shows paths inside the workspace without its prefix.
+        if (window.Transcript && data.root) window.Transcript.setRoot(data.root);
+        if (window.Preview) {
+            // The names Copanion mentions become links from this listing.
+            window.Preview.noteTree(data.files || [], requestedWorkspacePath, data.root);
+            window.Preview.linkify(messagesContainer);
+            noteTurnBaseline(requestedWorkspacePath);
+            settleWorkspace();
+            window.Activity?.threadChanged();
         }
     } catch (e) {
         console.error('Failed to load workspace files:', e);
-        tree.innerHTML = `<div class="canvas-empty"><p>Failed to load files</p></div>`;
-    }
-}
-
-// Render a file tree from API data
-function renderFileTree(files, depth) {
-    depth = depth || 0;
-    // Auto-collapse threshold: a directory with > AUTO_COLLAPSE_MIN
-    // immediate children is collapsed by default the first time we
-    // see it. Without this, a per_item/ dir with 189 files dumps
-    // everything into the panel and makes the workspace unscannable.
-    const AUTO_COLLAPSE_MIN = 20;
-    let html = '';
-    for (const f of files) {
-        if (f.type === 'dir') {
-            const dirPath = f.path || f.name;
-            const childCount = (f.children && f.children.length) || 0;
-            // Apply auto-collapse exactly once per dir per page-lifetime,
-            // so re-expanding manually is sticky.
-            if (childCount > AUTO_COLLAPSE_MIN
-                && !state.canvasAutoCollapsedSeen.has(dirPath)) {
-                state.canvasCollapsedDirs.add(dirPath);
-                state.canvasAutoCollapsedSeen.add(dirPath);
-            }
-            const isCollapsed = state.canvasCollapsedDirs.has(dirPath);
-            const caret = isCollapsed
-                ? '<svg class="ft-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>'
-                : '<svg class="ft-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-            const countBadge = childCount > 0
-                ? `<span class="ft-count">${childCount}</span>`
-                : '';
-            html += `<div class="file-tree-dir-label" data-dir-path="${escapeHtml(dirPath)}" style="padding-left:${depth * 16 + 8}px" onclick="toggleCanvasDir('${escapeHtml(dirPath)}')" title="${escapeHtml(dirPath)}">
-                ${caret}
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                <span class="ft-name">${escapeHtml(f.name)}</span>
-                ${countBadge}
-            </div>`;
-            if (!isCollapsed && f.children && f.children.length > 0) {
-                html += renderFileTree(f.children, depth + 1);
-            }
-        } else {
-            const sizeStr = formatFileSize(f.size || 0);
-            const ext = f.name.split('.').pop().toLowerCase();
-            const icon = getFileTreeIcon(ext);
-            html += `<div class="file-tree-item" style="padding-left:${depth * 16 + 8}px" onclick="openFileInViewer('${escapeHtml(f.path)}')" title="${escapeHtml(f.path)}">
-                ${icon}
-                <span class="ft-name">${escapeHtml(f.name)}</span>
-                <span class="ft-size">${sizeStr}</span>
-            </div>`;
-        }
-    }
-    return html;
-}
-
-// Toggle the collapsed/expanded state of a directory in the canvas
-// file tree. Re-renders from the cached tree data so we don't refetch
-// from the server on every click.
-function toggleCanvasDir(dirPath) {
-    if (state.canvasCollapsedDirs.has(dirPath)) {
-        state.canvasCollapsedDirs.delete(dirPath);
-    } else {
-        state.canvasCollapsedDirs.add(dirPath);
-    }
-    // Re-render in place using the cached tree data if available;
-    // otherwise fall back to a fresh fetch.
-    if (state._lastCanvasFiles) {
-        const tree = document.getElementById('canvasFileTree');
-        if (tree) tree.innerHTML = renderFileTree(state._lastCanvasFiles);
-    } else {
-        refreshCanvas();
-    }
-}
-
-function getFileTreeIcon(ext) {
-    const mdExts = ['md', 'txt', 'log'];
-    const codeExts = ['py', 'js', 'ts', 'css', 'html', 'json', 'yaml', 'yml', 'sh', 'bash', 'toml', 'cfg', 'ini', 'tex', 'bib', 'r', 'xml'];
-    const imgExts = ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'];
-    if (mdExts.includes(ext)) return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>';
-    if (codeExts.includes(ext)) return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
-    if (imgExts.includes(ext)) return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
-}
-
-// Open a file in the Editor tab (defaults to view mode)
-async function openFileInViewer(filePath) {
-    // If we have unsaved changes, confirm before navigating away
-    if (state.editorDirty) {
-        if (!confirm('You have unsaved changes. Discard them?')) return;
-    }
-    // Reset editor state
-    destroyEditor();
-    state.editorMode = 'view';
-    state.editorDirty = false;
-    state.editorConflict = null;
-    hideConflictBanner();
-
-    switchCanvasTab('viewer');
-    const headerEl = document.getElementById('viewerHeader');
-    const nameEl = document.getElementById('viewerFilename');
-    const contentEl = document.getElementById('viewerContent');
-    if (headerEl) headerEl.style.display = 'flex';
-    if (nameEl) nameEl.textContent = filePath.split('/').pop();
-    if (contentEl) contentEl.innerHTML = '<div class="canvas-empty"><p>Loading...</p></div>';
-
-    // Hide editor-specific buttons initially
-    const toggleBtn = document.getElementById('editorToggleBtn');
-    const saveBtn = document.getElementById('editorSaveBtn');
-    const dirtyDot = document.getElementById('editorDirtyDot');
-    if (toggleBtn) toggleBtn.style.display = 'none';
-    if (saveBtn) saveBtn.style.display = 'none';
-    if (dirtyDot) dirtyDot.style.display = 'none';
-
-    // Highlight active file in tree
-    document.querySelectorAll('.file-tree-item').forEach(el => el.classList.remove('active'));
-    document.querySelectorAll('.file-tree-item').forEach(el => {
-        if (el.title === filePath) el.classList.add('active');
-    });
-
-    try {
-        const resp = await fetch(`/workspace/content?path=${encodeURIComponent(filePath)}`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-        state.canvasViewerFile = data.path;
-        state.canvasViewerRaw = data.content || '';
-        state.editorBaseMtime = data.modified || null;
-        state.editorFileType = (data.extension || '').replace('.', '');
-
-        if (data.type === 'text') {
-            // Show edit button for text files (max 500KB for editing)
-            const canEdit = data.size < 512000;
-            state.editorEditable = canEdit;
-            if (toggleBtn && canEdit) toggleBtn.style.display = '';
-
-            const ext = state.editorFileType;
-            if (['md', 'txt'].includes(ext)) {
-                contentEl.innerHTML = `<div class="rendered-md">${renderCanvasMarkdown(data.content)}</div>`;
-            } else {
-                contentEl.innerHTML = `<pre class="raw-code">${escapeHtml(data.content)}</pre>`;
-            }
-        } else if (data.type === 'image') {
-            state.editorEditable = false;
-            contentEl.innerHTML = `<div class="viewer-image-container">
-                <img src="${data.download_url}" alt="${escapeHtml(data.name)}" class="viewer-image" />
-            </div>`;
-        } else if (data.type === 'pdf') {
-            state.editorEditable = false;
-            contentEl.innerHTML = `<div class="viewer-pdf-container">
-                <iframe src="${data.download_url}" class="viewer-pdf" title="${escapeHtml(data.name)}"></iframe>
-            </div>`;
-        } else {
-            state.editorEditable = false;
-            contentEl.innerHTML = `<div class="canvas-empty">
-                <p>Binary file: ${escapeHtml(data.name)} (${formatFileSize(data.size)})</p>
-                <button class="canvas-action-btn" style="width:auto;padding:6px 12px;font-size:12px" onclick="window.open('${data.download_url}')">Download</button>
-            </div>`;
-        }
-    } catch (e) {
-        console.error('Failed to load file:', e);
-        if (contentEl) contentEl.innerHTML = `<div class="canvas-empty"><p>Failed to load file</p></div>`;
     }
 }
 
@@ -940,8 +1400,8 @@ function copyViewerContent() {
         if (state.editorInstance) content = state.editorInstance.state.doc.toString();
         else { const ta = document.getElementById('editorFallback'); if (ta) content = ta.value; }
     }
-    if (!content) return;
-    navigator.clipboard.writeText(content).then(() => {
+    // An empty file is copied like any other, so that the click is answered.
+    navigator.clipboard.writeText(content || '').then(() => {
         showNotification('Copied to clipboard', 'success');
     }).catch(() => showNotification('Failed to copy', 'error'));
 }
@@ -969,6 +1429,80 @@ function getEditorLanguage(ext) {
     return fn ? [fn()] : [];
 }
 
+// CodeMirror is published as about thirty small packages, loaded from esm.sh.
+// esm.sh resolves every "^" dependency range to the newest release at the
+// time of the request, so pinning only the eight packages imported below let
+// the shared core (@codemirror/state, @codemirror/view) load a second time
+// in a newer version. An editor built from two copies of the core shows no
+// line numbers and no theme and never reports a change. So every package is
+// pinned: each address names the exact version of everything behind it.
+const CODEMIRROR_VERSIONS = {
+    '@codemirror/autocomplete': '6.20.4',
+    '@codemirror/commands': '6.11.2',
+    '@codemirror/lang-css': '6.3.1',
+    '@codemirror/lang-html': '6.4.12',
+    '@codemirror/lang-javascript': '6.2.5',
+    '@codemirror/lang-json': '6.0.2',
+    '@codemirror/lang-markdown': '6.5.3',
+    '@codemirror/lang-python': '6.2.1',
+    '@codemirror/language': '6.13.1',
+    '@codemirror/lint': '6.9.8',
+    '@codemirror/search': '6.7.3',
+    '@codemirror/state': '6.7.6',
+    '@codemirror/streamparser': '6.0.0',
+    '@codemirror/theme-one-dark': '6.1.3',
+    '@codemirror/view': '6.44.3',
+    '@lezer/common': '1.5.7',
+    '@lezer/css': '1.3.9',
+    '@lezer/highlight': '1.2.5',
+    '@lezer/html': '1.3.14',
+    '@lezer/javascript': '1.5.8',
+    '@lezer/json': '1.0.3',
+    '@lezer/lr': '1.4.14',
+    '@lezer/markdown': '1.8.3',
+    '@lezer/python': '1.1.22',
+    '@marijn/find-cluster-break': '1.0.4',
+    'codemirror': '6.0.2',
+    'crelt': '1.0.7',
+    'style-mod': '4.1.5',
+    'w3c-keyname': '2.2.8',
+};
+const CODEMIRROR_VIEW_NEEDS = [
+    '@codemirror/state', '@marijn/find-cluster-break', 'crelt', 'style-mod', 'w3c-keyname',
+];
+const CODEMIRROR_LANGUAGE_NEEDS = [
+    ...CODEMIRROR_VIEW_NEEDS, '@codemirror/view', '@codemirror/language', '@codemirror/streamparser',
+    '@lezer/common', '@lezer/highlight', '@lezer/lr',
+];
+// Everything each imported package depends on, directly or not. The list in
+// an address has to be exactly that package's own dependencies: with a longer
+// one esm.sh serves the shared packages under a second address, twice.
+const CODEMIRROR_NEEDS = {
+    '@codemirror/state': ['@marijn/find-cluster-break'],
+    '@codemirror/view': CODEMIRROR_VIEW_NEEDS,
+    '@codemirror/theme-one-dark': CODEMIRROR_LANGUAGE_NEEDS,
+    '@codemirror/lang-json': [...CODEMIRROR_LANGUAGE_NEEDS, '@lezer/json'],
+    '@codemirror/lang-python': [...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@lezer/python'],
+    '@codemirror/lang-javascript': [
+        ...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@codemirror/lint', '@lezer/javascript',
+    ],
+    '@codemirror/lang-markdown': [
+        ...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@codemirror/lint',
+        '@codemirror/lang-css', '@codemirror/lang-html', '@codemirror/lang-javascript',
+        '@lezer/css', '@lezer/html', '@lezer/javascript', '@lezer/markdown',
+    ],
+    'codemirror': [
+        ...CODEMIRROR_LANGUAGE_NEEDS, '@codemirror/autocomplete', '@codemirror/commands',
+        '@codemirror/lint', '@codemirror/search',
+    ],
+};
+
+function codeMirrorUrl(name) {
+    const needs = [...CODEMIRROR_NEEDS[name]].sort()
+        .map(dep => `${dep}@${CODEMIRROR_VERSIONS[dep]}`).join(',');
+    return `https://esm.sh/${name}@${CODEMIRROR_VERSIONS[name]}?deps=${needs}`;
+}
+
 // Lazy-load CodeMirror 6 from CDN (only on first edit)
 let _cmLoadPromise = null;
 function loadCodeMirror() {
@@ -982,14 +1516,14 @@ function loadCodeMirror() {
         try {
             const modules = await Promise.race([
                 Promise.all([
-                    import('https://esm.sh/@codemirror/view@6.36.5'),
-                    import('https://esm.sh/@codemirror/state@6.5.2'),
-                    import('https://esm.sh/codemirror@6.0.1'),
-                    import('https://esm.sh/@codemirror/theme-one-dark@6.1.2'),
-                    import('https://esm.sh/@codemirror/lang-markdown@6.3.2'),
-                    import('https://esm.sh/@codemirror/lang-python@6.1.7'),
-                    import('https://esm.sh/@codemirror/lang-json@6.0.1'),
-                    import('https://esm.sh/@codemirror/lang-javascript@6.2.3'),
+                    import(codeMirrorUrl('@codemirror/view')),
+                    import(codeMirrorUrl('@codemirror/state')),
+                    import(codeMirrorUrl('codemirror')),
+                    import(codeMirrorUrl('@codemirror/theme-one-dark')),
+                    import(codeMirrorUrl('@codemirror/lang-markdown')),
+                    import(codeMirrorUrl('@codemirror/lang-python')),
+                    import(codeMirrorUrl('@codemirror/lang-json')),
+                    import(codeMirrorUrl('@codemirror/lang-javascript')),
                 ]),
                 timeout,
             ]);
@@ -1023,6 +1557,17 @@ function createEditor(content, ext) {
     if (!container) return null;
 
     const {EditorView, EditorState, basicSetup, keymap: cm_keymap, oneDark} = window.CM;
+    // One Dark belongs to the dark theme and gives the editor its syntax
+    // colours there; in the light theme the editor keeps CodeMirror's light
+    // colours. In both, the surfaces come from the page, so the editor sits
+    // in the panel instead of forming a differently tinted block inside it.
+    const dark = state.theme === 'dark';
+    const surfaces = EditorView.theme({
+        '&': { backgroundColor: 'var(--bg-0)', ...(dark ? {} : { color: 'var(--text-0)' }) },
+        '.cm-gutters': { backgroundColor: 'var(--bg-0)', color: 'var(--text-2)', border: 'none' },
+        '.cm-activeLine': { backgroundColor: 'var(--surface-hover)' },
+        '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--text-1)' },
+    }, {dark});
 
     // Save keybinding (Ctrl+S / Cmd+S)
     const saveKeymap = cm_keymap.of([{
@@ -1034,7 +1579,9 @@ function createEditor(content, ext) {
         doc: content,
         extensions: [
             basicSetup,
-            oneDark,
+            // Before One Dark: of two themes, the earlier one wins.
+            surfaces,
+            ...(dark ? [oneDark] : []),
             saveKeymap,
             ...getEditorLanguage(ext),
             EditorView.updateListener.of(update => {
@@ -1045,9 +1592,11 @@ function createEditor(content, ext) {
             }),
             EditorView.theme({
                 '&': { height: '100%', fontSize: '12.5px' },
-                '.cm-scroller': { overflow: 'auto', fontFamily: "'Menlo','Monaco','Cascadia Code','Courier New',monospace" },
+                // Same type as the read-only source view, so text stays put
+                // when switching between viewing and editing.
+                '.cm-scroller': { overflow: 'auto', fontFamily: 'var(--font-mono)', lineHeight: '1.6' },
                 '.cm-content': { padding: '8px 0' },
-            }),
+            }, {dark}),
         ],
     });
 
@@ -1072,36 +1621,47 @@ async function toggleEditorMode() {
         const contentEl = document.getElementById('viewerContent');
         const editorEl = document.getElementById('editorContainer');
         let useFallback = false;
-        try {
-            if (!window.CM) {
-                if (contentEl) contentEl.innerHTML = '<div class="canvas-empty"><p>Loading editor...</p></div>';
+        if (!window.CM) {
+            const path = state.canvasViewerFile;
+            if (contentEl) contentEl.innerHTML = '<div class="canvas-empty"><p>Loading editor...</p></div>';
+            try {
                 await loadCodeMirror();
+            } catch (e) {
+                console.error('CodeMirror could not be loaded, using fallback:', e);
+                useFallback = true;
             }
-            // Switch to edit mode with CodeMirror
-            state.editorMode = 'edit';
-            if (contentEl) contentEl.style.display = 'none';
-            if (editorEl) editorEl.style.display = 'flex';
+            // Another file may be in front by now, one still loading or too
+            // large to edit: the editor would hold only a part of it.
+            if (state.canvasViewerFile !== path || !state.editorEditable || state.editorMode !== 'view') return;
+        }
+        if (!useFallback) {
+            try {
+                // Switch to edit mode with CodeMirror
+                state.editorMode = 'edit';
+                if (contentEl) contentEl.style.display = 'none';
+                if (editorEl) editorEl.style.display = 'flex';
 
-            // Create CodeMirror instance
-            state.editorInstance = createEditor(state.canvasViewerRaw, state.editorFileType);
-            if (!state.editorInstance) throw new Error('Editor creation returned null');
+                // Create CodeMirror instance
+                state.editorInstance = createEditor(state.canvasViewerRaw, state.editorFileType);
+                if (!state.editorInstance) throw new Error('Editor creation returned null');
 
-            // Update button states
-            const toggleBtn = document.getElementById('editorToggleBtn');
-            const saveBtn = document.getElementById('editorSaveBtn');
-            if (toggleBtn) {
-                toggleBtn.title = 'View rendered';
-                toggleBtn.classList.add('active');
-                // Swap icons: hide edit, show view
-                const editIcon = toggleBtn.querySelector('.icon-edit');
-                const viewIcon = toggleBtn.querySelector('.icon-view');
-                if (editIcon) editIcon.style.display = 'none';
-                if (viewIcon) viewIcon.style.display = '';
+                // Update button states
+                const toggleBtn = document.getElementById('editorToggleBtn');
+                const saveBtn = document.getElementById('editorSaveBtn');
+                if (toggleBtn) {
+                    toggleBtn.title = 'View rendered';
+                    toggleBtn.classList.add('active');
+                    // Swap icons: hide edit, show view
+                    const editIcon = toggleBtn.querySelector('.icon-edit');
+                    const viewIcon = toggleBtn.querySelector('.icon-view');
+                    if (editIcon) editIcon.style.display = 'none';
+                    if (viewIcon) viewIcon.style.display = '';
+                }
+                if (saveBtn) saveBtn.style.display = '';
+            } catch (e) {
+                console.error('CodeMirror editor failed, using fallback:', e);
+                useFallback = true;
             }
-            if (saveBtn) saveBtn.style.display = '';
-        } catch (e) {
-            console.error('CodeMirror editor failed, using fallback:', e);
-            useFallback = true;
         }
 
         if (useFallback) {
@@ -1131,45 +1691,50 @@ async function toggleEditorMode() {
             if (saveBtn) saveBtn.style.display = '';
             showNotification('Editor loaded (basic mode)', 'info');
         }
+        // The rendered/source switch belongs to the file view, not the editor.
+        document.getElementById('viewerHeader')?.classList.add('is-editing');
     } else {
         // Switch back to view mode
         if (state.editorDirty) {
             if (!confirm('You have unsaved changes. Discard them?')) return;
         }
-        state.editorMode = 'view';
-        state.editorDirty = false;
-        destroyEditor();
-
-        const contentEl = document.getElementById('viewerContent');
-        const editorEl = document.getElementById('editorContainer');
-        if (editorEl) editorEl.style.display = 'none';
-
-        // Re-render the file content (it was replaced by "Loading editor..." on entry)
-        if (contentEl) {
-            const ext = state.editorFileType;
-            if (['md', 'txt'].includes(ext)) {
-                contentEl.innerHTML = `<div class="rendered-md">${renderCanvasMarkdown(state.canvasViewerRaw)}</div>`;
-            } else {
-                contentEl.innerHTML = `<pre class="raw-code">${escapeHtml(state.canvasViewerRaw)}</pre>`;
-            }
-            contentEl.style.display = '';
-        }
-
-        const toggleBtn = document.getElementById('editorToggleBtn');
-        const saveBtn = document.getElementById('editorSaveBtn');
-        const dirtyDot = document.getElementById('editorDirtyDot');
-        if (toggleBtn) {
-            toggleBtn.title = 'Edit file';
-            toggleBtn.classList.remove('active');
-            // Swap icons: show edit, hide view
-            const editIcon = toggleBtn.querySelector('.icon-edit');
-            const viewIcon = toggleBtn.querySelector('.icon-view');
-            if (editIcon) editIcon.style.display = '';
-            if (viewIcon) viewIcon.style.display = 'none';
-        }
-        if (saveBtn) saveBtn.style.display = 'none';
-        if (dirtyDot) dirtyDot.style.display = 'none';
+        leaveEditMode();
+        // The pane showed "Loading editor…" on the way in: draw the file again.
+        if (window.Preview) window.Preview.renderActive();
     }
+}
+
+// Close the editor and give the pane back to the file view. Whether unsaved
+// edits may be dropped is the caller's decision.
+function leaveEditMode() {
+    state.editorMode = 'view';
+    state.editorDirty = false;
+    state.editorConflict = null;
+    destroyEditor();
+    hideConflictBanner();
+    const contentEl = document.getElementById('viewerContent');
+    const editorEl = document.getElementById('editorContainer');
+    if (editorEl) editorEl.style.display = 'none';
+    if (contentEl) contentEl.style.display = '';
+    const toggleBtn = document.getElementById('editorToggleBtn');
+    const saveBtn = document.getElementById('editorSaveBtn');
+    const dirtyDot = document.getElementById('editorDirtyDot');
+    if (toggleBtn) {
+        toggleBtn.title = 'Edit file';
+        toggleBtn.classList.remove('active');
+        // Swap icons: show edit, hide view
+        const editIcon = toggleBtn.querySelector('.icon-edit');
+        const viewIcon = toggleBtn.querySelector('.icon-view');
+        if (editIcon) editIcon.style.display = '';
+        if (viewIcon) viewIcon.style.display = 'none';
+    }
+    if (saveBtn) {
+        saveBtn.style.display = 'none';
+        saveBtn.classList.remove('dirty');
+    }
+    if (dirtyDot) dirtyDot.style.display = 'none';
+    document.getElementById('viewerHeader')?.classList.remove('is-editing');
+    syncUnloadWarning();
 }
 
 // Update the dirty indicator dot
@@ -1178,6 +1743,7 @@ function updateDirtyIndicator() {
     const saveBtn = document.getElementById('editorSaveBtn');
     if (dot) dot.style.display = state.editorDirty ? '' : 'none';
     if (saveBtn) saveBtn.classList.toggle('dirty', state.editorDirty);
+    syncUnloadWarning();
 }
 
 // Save the editor content
@@ -1193,6 +1759,7 @@ async function editorSave() {
         if (ta) content = ta.value;
     }
     if (content === undefined) return;
+    const path = state.canvasViewerFile;
 
     const saveBtn = document.getElementById('editorSaveBtn');
     if (saveBtn) saveBtn.classList.add('saving');
@@ -1202,7 +1769,7 @@ async function editorSave() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                path: state.canvasViewerFile,
+                path: path,
                 content: content,
                 base_mtime: state.editorBaseMtime || '',
             }),
@@ -1210,7 +1777,16 @@ async function editorSave() {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
 
-        if (data.status === 'conflict') {
+        if (state.canvasViewerFile !== path) {
+            // Another file is in front by now: leave its editor alone.
+            if (data.status === 'conflict') {
+                showNotification(`Not saved: Copanion changed ${path.split('/').pop()}`, 'warning');
+            } else {
+                window.Preview?.updateContent(path, content, data.mtime);
+                showNotification('File saved', 'success');
+                scheduleCanvasRefresh();
+            }
+        } else if (data.status === 'conflict') {
             // Show conflict banner
             state.editorConflict = {
                 serverContent: data.server_content,
@@ -1223,10 +1799,10 @@ async function editorSave() {
             state.editorBaseMtime = data.mtime;
             state.editorDirty = false;
             state.canvasViewerRaw = content;
+            if (window.Preview) window.Preview.updateContent(path, content, data.mtime);
             updateDirtyIndicator();
             showNotification('File saved', 'success');
-            // Refresh file tree to show updated size/time
-            if (state.canvasWorkspacePath) setTimeout(refreshCanvas, 300);
+            scheduleCanvasRefresh();
         }
     } catch (e) {
         console.error('Save failed:', e);
@@ -1250,7 +1826,7 @@ function hideConflictBanner() {
 
 // Conflict resolution: keep the user's version (force save)
 async function editorKeepMine() {
-    if (!state.canvasViewerFile || !state.editorInstance || !state.editorConflict) return;
+    if (!state.canvasViewerFile || !state.editorConflict) return;
     // Update base_mtime to server's latest so the save won't conflict again
     state.editorBaseMtime = state.editorConflict.serverMtime;
     state.editorConflict = null;
@@ -1279,46 +1855,98 @@ function editorAcceptTheirs() {
         });
         state.editorDirty = false;
         updateDirtyIndicator();
+    } else {
+        // The plain text box that stands in when CodeMirror did not load.
+        const box = document.getElementById('editorFallback');
+        if (box) box.value = serverContent;
+        updateDirtyIndicator();
     }
     state.canvasViewerRaw = serverContent;
-    showNotification('Loaded AI version', 'success');
+    if (window.Preview) window.Preview.updateContent(state.canvasViewerFile, serverContent, state.editorBaseMtime);
+    showNotification("Loaded Copanion's version", 'success');
 }
 
 // Handle file_changed WebSocket event
 function handleFileChanged(data) {
-    // If the user is currently viewing/editing this file and it was changed by the agent
-    if (data.by === 'agent' && state.canvasViewerFile === data.path) {
-        if (state.editorMode === 'edit' && state.editorInstance) {
-            // User is editing — fetch the server version and show conflict
-            fetch(`/workspace/content?path=${encodeURIComponent(data.path)}`)
-                .then(r => r.json())
-                .then(fileData => {
-                    state.editorConflict = {
-                        serverContent: fileData.content || '',
-                        serverMtime: fileData.modified,
-                    };
-                    showConflictBanner();
-                    showNotification('File modified by AI agent', 'warning');
-                })
-                .catch(e => console.error('Failed to fetch updated file:', e));
-        } else {
-            // User is in view mode — auto-reload
-            openFileInViewer(data.path);
-        }
+    const path = String(data.path || '');
+    if (data.by === 'agent' && path) {
+        // Counted towards the files offered under this turn's reply.
+        if (data.deleted) state.turnFiles.delete(path);
+        else state.turnFiles.set(path, true);
+        keepTurnFiles();
     }
+    const editingIt = state.editorMode === 'edit' && state.canvasViewerFile === path;
+    if (data.by === 'agent' && editingIt && !data.deleted) {
+        // The user is editing this very file: fetch Copanion's version and
+        // let them choose.
+        fetch(`/workspace/content?path=${encodeURIComponent(path)}`)
+            .then(r => r.json())
+            .then(fileData => {
+                if (state.editorMode !== 'edit' || state.canvasViewerFile !== path) return;
+                state.editorConflict = {
+                    serverContent: fileData.content || '',
+                    serverMtime: fileData.modified,
+                };
+                showConflictBanner();
+                showNotification('Copanion changed this file', 'warning');
+            })
+            .catch(e => console.error('Failed to fetch updated file:', e));
+    }
+    // An open tab reloads, or gets a dot when it is in the background.
+    if (window.Preview) window.Preview.fileChanged(data);
 
-    // Auto-refresh file tree
-    if (state.canvasWorkspacePath) {
-        setTimeout(refreshCanvas, 300);
-    }
+    // A file Copanion writes says which folder to follow.
+    const written = data.by === 'agent' && !!path && !data.deleted;
+    const adopted = written && adoptWorkspaceFor(path);
+    if (written) settleWorkspace();
+    if (!adopted) scheduleCanvasRefresh();
 }
 
-// Switch between canvas tabs
-function switchCanvasTab(tabName) {
-    document.querySelectorAll('.canvas-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
-    document.querySelectorAll('.canvas-tab-content').forEach(c => c.classList.remove('active'));
-    const target = document.getElementById('canvas' + tabName.charAt(0).toUpperCase() + tabName.slice(1) + 'Tab');
-    if (target) target.classList.add('active');
+// The server names the folder a task works in. This is how files left by the
+// commands Copanion runs get listed, which no file event announces.
+function handleWorkspaceAnnounced(data) {
+    const folder = String((data && data.path) || '').replace(/^\/+|\/+$/g, '');
+    if (!folder) return;
+    const current = state.canvasWorkspacePath;
+    // Nothing on show yet, or only an earlier task's folder in which nothing
+    // was made (a turn that just answered): this one takes its place.
+    if (!current || (state.canvasRootAnnounced && folder !== current)) {
+        openCanvas(folder, {quiet: true, announced: true});
+        return;
+    }
+    if (folder === current || folder.startsWith(current + '/')) return;
+    // A folder next to the one on show (the next task of the conversation),
+    // or one around it: widen to the folder that holds both.
+    const ancestor = commonPathPrefix(current, folder);
+    if (ancestor && ancestor !== current) openCanvas(ancestor, {quiet: true});
+}
+
+// Show the folder of a file Copanion just wrote. detectWorkspace looks at a
+// tool call before it runs, when a new file does not exist yet, so a turn
+// that only creates files would otherwise never show its folder. Same rule
+// as there: the file's folder first, then the nearest folder that holds
+// everything written so far, but never the shared root.
+function adoptWorkspaceFor(path) {
+    const folder = path.split('/').slice(0, -1).join('/');
+    if (!folder) return false;
+    const current = state.canvasWorkspacePath;
+    if (!current) {
+        openCanvas(folder);
+        return true;
+    }
+    if (folder === current || folder.startsWith(current + '/')) return false;
+    const ancestor = commonPathPrefix(current, folder);
+    if (ancestor && ancestor !== current) {
+        openCanvas(ancestor);
+        return true;
+    }
+    // Nothing in common with the folder the server named, and nothing made
+    // there yet: the work is going somewhere else, so show that instead.
+    if (!ancestor && state.canvasRootAnnounced) {
+        openCanvas(folder);
+        return true;
+    }
+    return false;
 }
 
 // Compute the longest common directory prefix of two FILE_BASE_PATH-relative
@@ -1341,6 +1969,7 @@ function commonPathPrefix(a, b) {
 
 // Auto-detect workspace from tool calls and skill activations
 async function detectWorkspace(toolName, toolInput) {
+    const sessionId = state.sessionId;
     if (!toolInput) return;
     const input = typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput);
 
@@ -1360,6 +1989,7 @@ async function detectWorkspace(toolName, toolInput) {
                 const resp = await fetch(`/workspace/resolve?path=${encodeURIComponent(wsPath)}`);
                 if (resp.ok) {
                     const result = await resp.json();
+                    if (state.sessionId !== sessionId) return;
                     if (result.accessible && result.exists && result.is_dir && result.relative
                         && result.relative !== state.canvasWorkspacePath) {
                         openCanvas(result.relative);
@@ -1421,6 +2051,7 @@ async function detectWorkspace(toolName, toolInput) {
                 const resp = await fetch(`/workspace/resolve?path=${encodeURIComponent(filePath)}`);
                 if (resp.ok) {
                     const result = await resp.json();
+                    if (state.sessionId !== sessionId) return;
                     if (!(result.accessible && result.exists && result.relative)) return;
                     // Parent directory of the file (or the dir itself for mkdir).
                     const parentRel = result.is_dir
@@ -1461,133 +2092,134 @@ async function detectWorkspace(toolName, toolInput) {
     }
 }
 
-// Render markdown for the file viewer
-function renderCanvasMarkdown(content) {
-    if (!content) return '';
-    let html = escapeHtml(content);
-    html = html.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
-    html = html.replace(/^#### (.+)$/gm, '<h4>$1</h4>');
-    html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
-    html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
-    html = html.replace(/^# (.+)$/gm, '<h1>$1</h1>');
-    html = html.replace(/^---$/gm, '<hr>');
-    html = html.replace(/^&gt; (.+)$/gm, '<blockquote>$1</blockquote>');
-    html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function(m, alt, url) {
-        let u = url.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-        return `<img src="${fixImageUrl(u)}" alt="${alt}">`;
-    });
-    html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(m, text, url) {
-        let u = url.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-        u = normalizeInternalUrl(u);
-        return `<a href="${u}" target="_blank" rel="noopener noreferrer">${text}</a>`;
-    });
-    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-    html = html.replace(/(^- .+$\n?)+/gm, function(block) {
-        return '<ul>' + block.trim().split('\n').map(l => '<li>' + l.replace(/^- /, '') + '</li>').join('') + '</ul>';
-    });
-    html = html.replace(/(^\d+\. .+$\n?)+/gm, function(block) {
-        return '<ol>' + block.trim().split('\n').map(l => '<li>' + l.replace(/^\d+\. /, '') + '</li>').join('') + '</ol>';
-    });
-    html = html.replace(/\n/g, '<br>');
-    return html;
-}
-
 // Handle action button click. During an active task, empty input means
 // interrupt; non-empty input means send live steering guidance.
-function handleActionClick() {
+//
+// The click that sends turns the same button into Stop, under the pointer. A
+// second click that belongs to that gesture (the other half of a double
+// click, or anything too soon after it to be a decision) is not a Stop.
+const SEND_CLICK_GRACE_MS = 400;
+let _sendClick = null;   // {at, count}: the click that last sent something
+
+function handleActionClick(event) {
+    const count = event && typeof event.detail === 'number' ? event.detail : 0;
     const hasText = !!messageInput.value.trim();
     if (state.isStreaming && !state.waitingForHumanInput && !hasText) {
+        if (_sendClick) {
+            const sameDoubleClick = count > 1 && count === _sendClick.count + 1;
+            if (sameDoubleClick || performance.now() - _sendClick.at < SEND_CLICK_GRACE_MS) return;
+        }
         abortTask();
     } else {
+        _sendClick = {at: performance.now(), count};
         sendMessage();
     }
 }
 
-// Set action button to send state (green, send icon)
+const PLACEHOLDER = {
+    idle: 'Ask Copanion to do something',
+    steer: 'Steer Copanion while it works',
+    reply: 'Reply to Copanion',
+};
+const HINT = {
+    idle: '',
+    steer: 'Enter sends this to the running task',
+    stop: 'Type to steer the task, or press the square to stop it',
+    stopping: 'Stopping at the next safe checkpoint',
+};
+
+// Set action button to send state
 function setActionButtonSend() {
-    console.log('Setting action button to SEND state');
     actionBtn.dataset.state = 'send';
     actionBtn.title = 'Send message';
+    actionBtn.setAttribute('aria-label', 'Send message');
     actionBtn.disabled = false;
-    if (inputHint) {
-        inputHint.innerHTML = '<kbd>Enter</kbd> to send · <kbd>Shift</kbd>/<kbd>Option</kbd> + <kbd>Enter</kbd> for newline';
-    }
+    if (inputHint) inputHint.textContent = HINT.idle;
     state.isStreaming = false;
+    state.stopRequested = false;
+    // With nothing running the box does not steer: it asks for a task, or
+    // for the reply to a question that is still open.
+    if (!state.waitingForHumanInput) messageInput.placeholder = PLACEHOLDER.idle;
 }
 
 // Set active-task state. The visible button is adaptive: interrupt when the
 // input is empty, send when the user has typed steering guidance.
 function setActionButtonStop() {
-    console.log('Setting action button to ACTIVE state');
     state.isStreaming = true;
     if (!state.waitingForHumanInput) {
-        messageInput.placeholder = 'Add guidance while Copanion works... (Enter to steer; Shift/Option+Enter for newline)';
+        messageInput.placeholder = PLACEHOLDER.steer;
     }
     updateActionButtonForInput();
 }
 
-// Set action button to stopping state (gray, stop icon, disabled)
+// Set action button to stopping state (stop icon, disabled)
 function setActionButtonStopping() {
-    console.log('Setting action button to STOPPING state');
     actionBtn.dataset.state = 'stopping';
     actionBtn.disabled = true;
-    actionBtn.title = 'Stopping...';
-    if (inputHint) {
-        inputHint.textContent = 'Stopping at the next safe checkpoint...';
-    }
+    actionBtn.title = 'Stopping';
+    actionBtn.setAttribute('aria-label', 'Stopping');
+    if (inputHint) inputHint.textContent = HINT.stopping;
 }
 
 // Abort current task
 function abortTask() {
     if (!state.isStreaming) return;
-    
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-        state.ws.send(JSON.stringify({ type: 'abort' }));
-        setActionButtonStopping();
-        updateStepsStatus('running', 'Stopping...');
-        addStepItem('status', '🛑', 'Stopping', 'Sending stop signal...');
+
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        // Nothing can be asked of the run from here. Say so and leave the
+        // page as it is; Stop works again once the connection is back.
+        showNotification('Reconnect before stopping this task', 'error');
+        return;
+    }
+    state.ws.send(JSON.stringify({ type: 'abort' }));
+    // From here until the run ends the page says "Stopping" and takes no
+    // more input for this run, whatever the run still reports.
+    state.stopRequested = true;
+    setActionButtonStopping();
+    updateStepsStatus('running', 'Stopping...');
+    if (document.querySelector('.message.assistant.streaming')) {
+        updateConversationStatus('Stopping…');
     }
 }
 
 // Auto-resize textarea based on content
 function autoResizeTextarea() {
-    messageInput.style.height = 'auto';
-    messageInput.style.height = Math.min(messageInput.scrollHeight, 200) + 'px';
+    // An empty box takes its height from the stylesheet, which differs between
+    // the start screen and a conversation. Only typed text needs measuring.
+    messageInput.style.height = '';
+    if (messageInput.value) {
+        messageInput.style.height = Math.min(messageInput.scrollHeight, 200) + 'px';
+    }
     updateActionButtonForInput();
 }
 
 function updateActionButtonForInput() {
     if (!actionBtn) return;
-    if (!state.isStreaming || state.waitingForHumanInput) {
-        actionBtn.dataset.state = 'send';
-        actionBtn.title = 'Send message';
+    const setButton = (stateName, label) => {
+        actionBtn.dataset.state = stateName;
+        actionBtn.title = label;
+        actionBtn.setAttribute('aria-label', label);
         actionBtn.disabled = false;
-        if (inputHint) {
-            inputHint.innerHTML = '<kbd>Enter</kbd> to send · <kbd>Shift</kbd>/<kbd>Option</kbd> + <kbd>Enter</kbd> for newline';
-        }
+    };
+    if (!state.isStreaming || state.waitingForHumanInput) {
+        setButton('send', 'Send message');
+        if (inputHint) inputHint.textContent = HINT.idle;
         return;
     }
-    const hasText = !!messageInput.value.trim();
-    if (hasText) {
-        actionBtn.dataset.state = 'send';
-        actionBtn.title = 'Send steering guidance';
-        actionBtn.disabled = false;
-        if (inputHint) {
-            inputHint.innerHTML = '<kbd>Enter</kbd> to steer · <kbd>Shift</kbd>/<kbd>Option</kbd> + <kbd>Enter</kbd> for newline';
-        }
+    if (state.stopRequested) {
+        setActionButtonStopping();
+        return;
+    }
+    if (messageInput.value.trim()) {
+        setButton('send', 'Send steering guidance');
+        if (inputHint) inputHint.textContent = HINT.steer;
     } else {
-        actionBtn.dataset.state = 'stop';
-        actionBtn.title = 'Interrupt current task';
-        actionBtn.disabled = false;
-        if (inputHint) {
-            inputHint.textContent = 'Type to steer, or press the square to interrupt';
-        }
+        setButton('stop', 'Interrupt current task');
+        if (inputHint) inputHint.textContent = HINT.stop;
     }
 }
 
-// Fill the chat input with a preset prompt when a capability card is clicked
+// Fill the chat input with a preset prompt when a suggestion is clicked
 function fillPrompt(type) {
     const prompts = {
         'general-chat': 'Please tell me a joke',
@@ -1687,10 +2319,16 @@ function connectWebSocket() {
         startWsHeartbeat();
         checkServerStatus();
         hideDisconnectedBanner();
+        if (window.ModelPicker) window.ModelPicker.refresh();
         // Re-attach to any in-flight task for this browser session. The
         // server replies with `{type:"subscribed", active, replay_count}`
         // and (if active) replays buffered events with `replayed:true`.
-        sendSubscribe();
+        // While the connection was down another tab may have had a whole
+        // exchange in this conversation, which the server no longer replays:
+        // start from that tab's saved copy then.
+        const newer = newerSavedCopy();
+        if (newer) adoptSavedCopy(newer);
+        else sendSubscribe();
 
         // Send a ping every 5 minutes to keep the worker alive while the page is open
         if (state.wsPingInterval) clearInterval(state.wsPingInterval);
@@ -1707,6 +2345,7 @@ function connectWebSocket() {
             return;
         }
         console.log('WebSocket disconnected');
+        window.MessageEdit?.release();
         if (state.wsPingInterval) { clearInterval(state.wsPingInterval); state.wsPingInterval = null; }
         statusDot.classList.remove('connected');
         statusDot.classList.add('disconnected');
@@ -1816,9 +2455,7 @@ function _ensureDisconnectedBanner() {
     banner.className = 'ws-disconnected-banner';
     banner.style.display = 'none';
     banner.innerHTML = `
-        <span class="ws-banner-icon">\u26a0\ufe0f</span>
-        <span class="ws-banner-text" id="wsBannerText">Disconnected from server. Your task may still be running \u2014 it will
-        reattach automatically when the connection is restored.</span>
+        <span class="ws-banner-text" id="wsBannerText">Disconnected from the server. A running task keeps going, and this page reattaches when the connection is back.</span>
         <button class="ws-banner-btn" id="wsReattachBtn" type="button">Reattach now</button>
     `;
     const header = document.querySelector('.chat-header');
@@ -1936,14 +2573,14 @@ function _refreshBannerTextForFailures() {
     if (!text) return;
     if (state.wsReattachFailures > 0) {
         text.textContent =
-            `Disconnected from server. Reattach attempt failed `
+            `Disconnected from the server. Reattaching failed `
             + `(${state.wsReattachFailures} ${state.wsReattachFailures === 1 ? 'try' : 'tries'}). `
-            + `The page will keep retrying — click Retry now to try again immediately, `
-            + `or reload the page if this persists.`;
+            + `The page keeps retrying. Choose Retry now to try again straight away, `
+            + `or reload the page if this goes on.`;
     } else {
         text.textContent =
-            `Disconnected from server. Your task may still be running \u2014 it will `
-            + `reattach automatically when the connection is restored.`;
+            `Disconnected from the server. A running task keeps going, and this `
+            + `page reattaches when the connection is back.`;
     }
 }
 
@@ -2021,9 +2658,10 @@ function handleWebSocketMessage(data) {
     // subscription right after the user switches conversation tabs, and
     // (2) any other accidental cross-session leakage. Events without a
     // session_id (status, ack, file_changed, etc.) pass through.
+    // The reply to a subscription is no exception: one for the conversation
+    // left a moment ago would put that one's plan and state on this one.
     if (data && data.session_id && state.sessionId
-            && data.session_id !== state.sessionId
-            && data.type !== 'subscribed') {
+            && data.session_id !== state.sessionId) {
         console.log(
             `Dropping event for session ${data.session_id} ` +
             `(active session is ${state.sessionId})`
@@ -2031,12 +2669,18 @@ function handleWebSocketMessage(data) {
         return;
     }
 
-    // Persist the highest seq we've processed for this session so a future
-    // re-subscribe (tab switch, refresh) tells the server not to replay
-    // events we have already rendered. Done BEFORE dispatch so even an
-    // event handler that throws still records progress.
+    window.Activity?.onEvent(data);
+    window.ContextMeter?.onEvent(data);
+
+    // Note the highest seq applied to this thread so a future re-subscribe
+    // (tab switch, refresh) tells the server not to replay events it already
+    // shows. Done BEFORE dispatch so even an event handler that throws still
+    // records progress. An event the thread already contains stops here.
     if (data && typeof data.seq === 'number' && data.session_id) {
-        bumpLastSeenSeq(data.session_id, data.seq, data.stream_id);
+        if (!takeEvent(data)) {
+            console.log(`Dropping event ${data.seq} (${data.type}): already in this thread`);
+            return;
+        }
     }
 
     switch (data.type) {
@@ -2061,7 +2705,6 @@ function handleWebSocketMessage(data) {
             state.currentPlan = null;
             state.currentTurnStep = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
 
             // Action-button state ALWAYS follows the server's `active`
             // flag, regardless of replay count. Otherwise: switch back
@@ -2071,6 +2714,13 @@ function handleWebSocketMessage(data) {
             // because the server-side session is already busy.
             if (active) {
                 state.isStreaming = true;
+                // The page has just re-synced with the server and cannot tell
+                // whether an earlier Stop got through; offer Stop again.
+                state.stopRequested = false;
+                // Nor whether a question it was showing is still open: the
+                // server says so right after the replay if it is (ask_human
+                // with `pending`), and the reply box comes back then.
+                state.waitingForHumanInput = false;
                 setActionButtonStop();
                 updateStepsStatus('running', 'Running');
             } else {
@@ -2078,8 +2728,12 @@ function handleWebSocketMessage(data) {
                 const currentStatusText = (stepsStatus.textContent || '').trim();
                 state.isStreaming = false;
                 state.waitingForHumanInput = false;
-                messageInput.placeholder = 'Type your message... (Enter to send; Shift/Option+Enter for newline)';
-                removeEmptyStreamingStatusBubble();
+                messageInput.placeholder = PLACEHOLDER.idle;
+                // With nothing left to replay, a live turn still on screen
+                // will never finish: keep its work log as a folded segment.
+                // With a replay coming, the replayed events continue it.
+                if (count === 0) settleOrphanedLiveTurn();
+                else removeEmptyStreamingStatusBubble();
                 setActionButtonSend();
                 if (count > 0 || hadRunningStatus
                         || currentStatusText === 'Disconnected'
@@ -2088,31 +2742,12 @@ function handleWebSocketMessage(data) {
                 }
             }
 
-            if (count > 0) {
-                clearStepsPanel();
-                if (active) {
-                    addStepItem('status', '🔄', 'Resumed',
-                        `Re-attached to in-flight task (${count} step(s) replayed)`);
-                } else {
-                    addStepItem('status', '📥', 'Loading',
-                        `Loading completed task result (${count} step(s) replayed)`);
-                }
-            } else if (active) {
-                // No replay needed but task is live — let the user know
-                // we are watching it (the steps panel was just blanked
-                // by loadConversation).
-                clearStepsPanel();
-                addStepItem('status', '🔄', 'Resumed',
-                    'Re-attached to in-flight task');
-            }
             if (active) {
                 state.currentPlan = snapshot.plan || null;
-                state.subagentProgressTruncated = !!snapshot.subagents_truncated;
                 for (const child of (snapshot.subagents || [])) {
                     updateSubagentProgress(child, false);
                 }
-                const activeChildren = [...state.subagentProgress.values()]
-                    .filter(item => item.status === 'running').length;
+                const activeChildren = state.subagentProgress.size;
                 updateConversationStatus(turnStatus(
                     activeChildren > 0
                         ? `${activeChildren} subagent${activeChildren === 1 ? '' : 's'} active`
@@ -2121,58 +2756,101 @@ function handleWebSocketMessage(data) {
             }
             break;
         }
-        case 'status':
-            updateStepsStatus('running', data.message);
-            addStepItem('status', '🚀', 'Starting', data.message);
-            updateConversationStatus(data.message);
+        case 'status': {
+            const text = data.message === 'Starting task execution' ? 'Starting…' : (data.message || 'Working…');
+            updateStepsStatus('running', 'Running');
+            updateConversationStatus(text);
             break;
+        }
 
         case 'task_started': {
+            noteTurnStarted(data);
             // Server-side echo of the user's prompt, replayed on reconnect.
             // Lets a refreshed / new-device client rebuild the user bubble
             // when the original task was issued before the page loaded.
             // Skipped if we already have this message locally (live path,
             // where sendMessage() pushed the prompt before the WS round
             // trip — the common case).
+            // The elapsed-time label counts from the browser's own send time
+            // when it has one; a replayed start can only use the server's.
+            if (data.model) {
+                state.turnModel = {model: String(data.model), effort: String(data.reasoning_effort || '')};
+            }
+            if (data.started_at && (data.replayed || !state.turnStartedAt)) {
+                const startedMs = Number(data.started_at) * 1000;
+                if (Number.isFinite(startedMs)) state.turnStartedAt = Math.min(startedMs, Date.now());
+            }
             const taskText = data.task || '';
             if (!taskText) break;
-            const lastUser = [...state.messages].reverse().find(m => m.role === 'user');
-            if (lastUser && lastUser.content === taskText) break;
-            // Remove the welcome card if still showing.
-            const welcome = messagesContainer.querySelector('.welcome-message');
-            if (welcome) welcome.remove();
-            const ts = data.started_at
-                ? new Date(data.started_at * 1000).toISOString()
-                : new Date().toISOString();
-            const msgEl = createMessageElement('user', taskText, false, ts);
-            messagesContainer.appendChild(msgEl);
-            state.messages.push({ role: 'user', content: taskText, timestamp: ts });
-            // Persist the reconstructed conversation so it shows in the
-            // history list even if the user never receives final_result.
-            saveCurrentConversation();
-            scrollToBottom();
+            // An edited message replaces the one it was made from, and all
+            // that followed. A replay may find that already done.
+            const known = !data.rewound ? claimOwnMessage(taskText, 'task', data.seq, data.turn_id)
+                : data.replayed && state.messages.some(m => m.echoed === data.seq && m.content === taskText);
+            if (!known) {
+                if (data.rewound) window.MessageEdit?.cut(data.rewound);
+                // Remove the welcome card if still showing.
+                const welcome = messagesContainer.querySelector('.welcome-message');
+                if (welcome) welcome.remove();
+                const ts = data.started_at
+                    ? new Date(data.started_at * 1000).toISOString()
+                    : new Date().toISOString();
+                const msgEl = createMessageElement('user', taskText, false, ts);
+                window.MessageEdit?.offer(msgEl);
+                messagesContainer.appendChild(msgEl);
+                state.messages.push({
+                    role: 'user', content: taskText, timestamp: ts,
+                    ...(typeof data.seq === 'number' ? {echoed: data.seq} : {}),
+                    ...(data.turn_id ? {turnId: data.turn_id} : {}),
+                });
+                // Persist the reconstructed conversation so it shows in the
+                // history list even if the user never receives final_result.
+                saveCurrentConversation();
+                scrollToBottom();
+            }
+            // A task this tab did not send and is not yet following: it was
+            // started from another tab or device. Follow it like one's own.
+            if (!data.replayed && !state.isStreaming) followRunStartedElsewhere();
             break;
         }
 
-        case 'thinking':
-            // Store thinking content and add to steps panel (truncated for display)
-            state.lastThinkingContent = data.content;
-            state.lastThinkingStepId = addThinkingStep(data.content);
-            updateConversationStatus(turnStatus('Thinking…'));
+        case 'thinking': {
+            // Text the model wrote this step. With tool calls it is a note
+            // about the work and stays in the transcript. Without them it is
+            // normally the answer, which final_result delivers next: hold it
+            // back until we know, so the answer is not shown twice.
+            const turn = liveTurn();
+            if (data.has_tool_calls === false) {
+                turn.holdNote(data.content);
+                updateConversationStatus('Wrapping up…');
+            } else {
+                turn.addNote(data.content);
+                updateConversationStatus('Thinking…');
+            }
+            scheduleLiveTurnSave();
             break;
-            
-        case 'tool_start':
-            addStepItem('tool-start', '🔧', `Tool: ${data.tool_name}`, formatToolInput(data.tool_input), data.tool_name);
-            updateConversationStatus(turnStatus(`Running ${data.tool_name}`));
+        }
+
+        case 'tool_start': {
+            liveTurn().addTool({id: data.tool_call_id, name: data.tool_name, input: data.tool_input});
+            updateConversationStatus(window.Transcript.statusFor(data.tool_name, data.tool_input));
             // Canvas: detect workspace (async — non-blocking)
             detectWorkspace(data.tool_name, data.tool_input).catch(e => console.warn('detectWorkspace error', e));
+            scheduleLiveTurnSave();
             break;
+        }
 
         case 'tool_result':
-            updateToolResultStep(data.tool_name, data.output, data.success);
-            updateConversationStatus(turnStatus(`${data.success === false ? 'Issue with' : 'Finished'} ${data.tool_name}`));
+        case 'tool_error': {
+            const failed = data.type === 'tool_error' || data.success === false;
+            const turn = liveTurn();
+            turn.finishTool({id: data.tool_call_id, name: data.tool_name, output: data.output, success: !failed});
+            // Calls can run side by side: keep naming one that is still going.
+            const stillRunning = turn.lastRunning();
+            updateConversationStatus(stillRunning
+                ? window.Transcript.statusFor(stillRunning.name, stillRunning.input)
+                : 'Thinking…');
             // Canvas: handle open_canvas tool result
-            if (data.tool_name === 'open_canvas' && data.success) {
+            if (data.tool_name === 'open_canvas' && !failed) {
                 try {
                     const result = typeof data.output === 'string' ? JSON.parse(data.output) : data.output;
                     if (result && result.canvas_action === 'open' && result.path) {
@@ -2182,23 +2860,30 @@ function handleWebSocketMessage(data) {
                     console.warn('Canvas: failed to parse open_canvas result', e);
                 }
             }
-            // Canvas: refresh file tree on write_file
-            if (data.tool_name === 'write_file' && state.canvasWorkspacePath) {
-                setTimeout(refreshCanvas, 500);
-            }
+            // Canvas: list the folder again. Any tool can leave files behind
+            // (a command most of all), so this is not only for write_file.
+            scheduleCanvasRefresh();
+            scheduleLiveTurnSave();
             break;
+        }
+
+        case 'tool_stdout': {
+            // Live output of the command that is running.
+            const turn = currentLiveTurn();
+            if (turn) turn.appendStdout(data.chunk);
+            break;
+        }
 
         case 'map_progress':
             // Live progress beacon from copanion_sdk's report_progress().
-            // Find-or-create a single card keyed by `label` so 189
+            // Find-or-create a single bar keyed by `label` so 189
             // increments render as one updating bar, not 189 lines.
             renderMapProgress(data);
             break;
 
         case 'subagent_progress': {
             updateSubagentProgress(data);
-            const activeChildren = [...state.subagentProgress.values()]
-                .filter(item => item.status === 'running').length;
+            const activeChildren = state.subagentProgress.size;
             updateConversationStatus(turnStatus(
                 activeChildren > 0
                     ? `${activeChildren} subagent${activeChildren === 1 ? '' : 's'} active`
@@ -2206,53 +2891,76 @@ function handleWebSocketMessage(data) {
             ));
             break;
         }
-            
-        case 'step_start':
+
+        case 'step_start': {
             state.currentTurnStep = data.step;
-            addStepItem('step', '🔄', `Step ${data.step}`, 'Processing...');
-            updateConversationStatus(turnStatus('Working…'));
+            // Another step means the text held back was a note, not the answer.
+            const turn = currentLiveTurn();
+            if (turn) turn.flushHeld();
+            updateConversationStatus('Thinking…');
             break;
-            
+        }
+
+        case 'forcing_continuation': {
+            // The agent's own completion check decided the work is not done.
+            const turn = liveTurn();
+            turn.flushHeld();
+            turn.addStatus('Not done yet, continuing.');
+            updateConversationStatus('Thinking…');
+            scheduleLiveTurnSave();
+            break;
+        }
+
+        case 'stopping': {
+            // The run is ending early; a summary of what was done follows.
+            const reasons = {
+                max_steps: 'Reached the step limit.',
+                timeout: 'Reached the time limit.',
+                budget: 'Reached the budget limit.',
+                llm_error: 'The model call failed.',
+            };
+            liveTurn().addStatus(`${reasons[data.reason] || 'Stopping early.'} Writing up what was done.`);
+            updateConversationStatus('Wrapping up…');
+            break;
+        }
+
+        case 'start':
+        case 'budget':
+        case 'workflow_status':
         case 'step_complete':
-            // Update the last step item
+        case 'backend_ready':   // the multi-user gateway has reached this user's worker
+            // Bookkeeping events with nothing to show in the transcript.
             break;
-            
+
         case 'final_result':
             finishPendingIaiWidgets();
-            // Remove the last thinking step if it contains the same content as final result
-            console.log('Received final_result event');
-            removeLastThinkingIfDuplicate(data.content);
-            finishAssistantMessage(data.content, data.steps, data.tool_calls);
+            finishAssistantMessage(data.content, data.steps, data.tool_calls, {used: turnModelFrom(data)});
             updateStepsStatus('idle', 'Completed');
-            addStepItem('complete', '✅', 'Completed', `${data.steps} steps, ${data.tool_calls} tool calls`);
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             state.waitingForHumanInput = false;
-            messageInput.placeholder = 'Type your message... (Enter to send; Shift/Option+Enter for newline)';
+            messageInput.placeholder = PLACEHOLDER.idle;
             setActionButtonSend();
             break;
             
         case 'aborted':
             finishPendingIaiWidgets();
-            console.log('Received aborted event');
-            finishAssistantMessage(data.message, data.step, data.tool_calls);
+            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped', used: turnModelFrom(data)});
             updateStepsStatus('idle', 'Stopped');
-            addStepItem('aborted', '🛑', 'Stopped',
-                (data.step != null) ? `Task stopped at step ${data.step}` : 'Task stopped');
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             state.waitingForHumanInput = false;
-            messageInput.placeholder = 'Type your message... (Enter to send; Shift/Option+Enter for newline)';
+            messageInput.placeholder = PLACEHOLDER.idle;
             setActionButtonSend();
             break;
 
         case 'abort_received':
             // Server acknowledged abort request, waiting for agent to stop
-            addStepItem('status', '⏳', 'Stopping', data.message);
+            if (document.querySelector('.message.assistant.streaming')) {
+                updateConversationStatus('Stopping…');
+            }
             break;
 
         case 'iai_widget':
@@ -2267,15 +2975,29 @@ function handleWebSocketMessage(data) {
             updateIaiWidget({...data, action: 'error'});
             break;
 
-        case 'steer_received':
-            addStepItem('status', '↪', 'Steer queued',
-                (data.message || '').substring(0, 200));
+        case 'steer_received': {
+            // The server's word that guidance reached the run. Sent from this
+            // tab, it is already in the thread; from another tab or device it
+            // joins the thread here.
+            const guidance = String(data.message || '');
+            if (guidance && !claimOwnMessage(guidance, 'steer', data.seq)) {
+                showSteerMessage(guidance, {
+                    timestamp: data.received_at ? new Date(data.received_at * 1000).toISOString() : null,
+                    echoed: data.seq,
+                });
+                scrollToBottom();
+            }
             updateStepsStatus('running', 'Steer queued');
+            break;
+        }
+
+        case 'rewind_refused':
+            window.MessageEdit?.release(data.message);
             break;
 
         case 'steer_applied':
-            addStepItem('status', '↪', 'Steer applied',
-                (data.message || `${data.count || 1} update(s)`).substring(0, 200));
+            // The running task has now read the guidance.
+            if (state.isStreaming) liveTurn().addStatus('Picked up your guidance.');
             updateStepsStatus('running', 'Adapting...');
             break;
 
@@ -2284,10 +3006,13 @@ function handleWebSocketMessage(data) {
             if (data.action === 'suggest') receiveReportSteering(data);
             break;
 
-        case 'info':
+        case 'info': {
             // Informational message from server
-            addStepItem('status', 'ℹ️', 'Info', data.message);
+            const turn = currentLiveTurn();
+            if (turn) turn.addStatus(data.message);
+            else if (data.message) showNotification(data.message, 'info');
             break;
+        }
 
         case 'scheduled_result':
             // Result delivered from a background scheduled task
@@ -2300,23 +3025,33 @@ function handleWebSocketMessage(data) {
 
         case 'ask_human':
             // Agent is asking the user a question via ask_human tool
-            handleAskHuman(data.question);
+            handleAskHuman(data);
+            break;
+
+        case 'ask_human_answered':
+            handleQuestionAnswered(data);
             break;
 
         case 'error':
             console.log('Received error event:', data.message);
+            window.MessageEdit?.release();
             showError(data.message);
+            if (window.ModelPicker && /^(Unknown model|Invalid (model|reasoning_effort))/.test(String(data.message || ''))) {
+                window.ModelPicker.refresh({force: true});
+            }
             updateStepsStatus('idle', 'Error');
-            addStepItem('error', '❌', 'Error', data.message);
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             setActionButtonSend();
             break;
 
         case 'file_changed':
             handleFileChanged(data);
+            break;
+
+        case 'workspace':
+            handleWorkspaceAnnounced(data);
             break;
 
         case 'plan_update':
@@ -2331,92 +3066,131 @@ function handleWebSocketMessage(data) {
     }
     
     scrollToBottom();
-    scrollStepsToBottom();
 }
 
-// Update steps panel status
+// The header's status label. It is the one place that says whether a task
+// is running; the reconnect logic and the tests read its text.
+const QUIET_STATUSES = new Set(['Idle', 'Ready', 'History']);
 function updateStepsStatus(status, message) {
+    let text = message || 'Idle';
+    // Same rule as the transcript's status line: once Stop is pressed the
+    // header says so until the run has ended.
+    if (status === 'running' && state.stopRequested) text = 'Stopping...';
     if (status === 'running') {
-        stepsStatus.innerHTML = `<span class="status-running">${message}</span>`;
+        stepsStatus.innerHTML = `<span class="status-running">${escapeHtml(text)}</span>`;
     } else {
-        stepsStatus.innerHTML = `<span class="status-idle">${message || 'Idle'}</span>`;
+        // Resting states say nothing useful; keep the header quiet.
+        const quiet = QUIET_STATUSES.has(text) ? ' status-quiet' : '';
+        stepsStatus.innerHTML = `<span class="status-idle${quiet}">${escapeHtml(text)}</span>`;
     }
 }
 
-// Compose the inline turn-status label shown next to the spinner under the
-// Copanion bubble (the "Step N" line). Mirrors the interactive-CLI status:
-// the current step plus what the agent is doing right now.
+// Text for the live status line under the running turn.
 function turnStatus(activity) {
-    const n = state.currentTurnStep;
-    if (n && activity) return `Step ${n} · ${activity}`;
-    if (n) return `Step ${n}`;
     return activity || 'Working…';
 }
 
-// Add a thinking step - returns the step ID for later reference
-function addThinkingStep(content) {
-    // Clear empty state if present
-    const emptyState = stepsContainer.querySelector('.steps-empty');
-    if (emptyState) {
-        emptyState.remove();
-    }
-    
-    const stepId = ++state.currentStepId;
-    const time = new Date().toLocaleTimeString();
-    
-    // Truncate thinking content for display (show preview only)
-    const truncatedContent = truncateThinking(content, 800);
-    
-    const stepDiv = document.createElement('div');
-    stepDiv.className = 'step-item thinking';
-    stepDiv.dataset.stepId = stepId;
-    
-    stepDiv.innerHTML = `
-        <div class="step-header">
-            <span class="step-icon">💭</span>
-            <span class="step-title">Thinking</span>
-            <span class="step-time">${time}</span>
-        </div>
-        <div class="step-content">${formatStepContent(truncatedContent)}</div>
-    `;
-    
-    stepsContainer.appendChild(stepDiv);
-    scrollStepsToBottom();
-    
-    return stepId;
+// ---- The running turn's work log (see transcript.js) ----
+
+// The live turn, if one is on screen.
+function currentLiveTurn() {
+    const el = document.querySelector('.message.assistant.streaming');
+    return el && window.Transcript ? window.Transcript.turnFor(el) : null;
 }
 
-// Truncate thinking content for display
-function truncateThinking(content, maxLength) {
-    if (!content) return '';
-    if (content.length <= maxLength) return content;
-    return content.substring(0, maxLength) + '...';
+// The live turn, creating the streaming bubble first when an event arrives
+// before anything else has (a replay, a reconnect).
+function liveTurn() {
+    let el = document.querySelector('.message.assistant.streaming');
+    if (!el) {
+        updateConversationStatus(state.lastStatus || 'Working…');
+        el = document.querySelector('.message.assistant.streaming');
+    }
+    const turn = window.Transcript.attach(el, {startedAt: state.turnStartedAt || Date.now()});
+    adoptCarriedCalls(el);
+    return turn;
 }
 
-// Remove the last thinking step if it duplicates the final result
-function removeLastThinkingIfDuplicate(finalContent) {
-    if (!state.lastThinkingStepId || !state.lastThinkingContent) return;
-    
-    // Check if the thinking content is similar to final content
-    // (either exact match or thinking is a subset of final)
-    const thinkingNormalized = state.lastThinkingContent.trim().toLowerCase();
-    const finalNormalized = finalContent.trim().toLowerCase();
-    
-    // If they're similar enough, remove the thinking step
-    if (thinkingNormalized === finalNormalized || 
-        finalNormalized.includes(thinkingNormalized) ||
-        thinkingNormalized.includes(finalNormalized) ||
-        similarity(thinkingNormalized, finalNormalized) > 0.8) {
-        
-        const thinkingStep = stepsContainer.querySelector(`[data-step-id="${state.lastThinkingStepId}"]`);
-        if (thinkingStep) {
-            thinkingStep.remove();
-        }
+// Calls that were still going when the live turn was split carry on in the
+// bubble that continues it.
+function adoptCarriedCalls(el) {
+    const carried = state.carriedCalls;
+    if (!el || !carried || !carried.length) return;
+    state.carriedCalls = null;
+    window.Transcript.attach(el, {startedAt: state.turnStartedAt || Date.now()}).adopt(carried);
+}
+
+function liveTurnSnapshot() {
+    const turn = currentLiveTurn();
+    return turn && (turn.hasEntries() || turn.held) ? turn.snapshot() : null;
+}
+
+// Fold the running turn's log where it stands and save it as a segment of
+// the transcript. Returns false when there was nothing logged.
+//
+// With carryRunning, calls that have not finished are not folded away with
+// the rest: the run goes on, their results are still to come, and they are
+// shown, still running, in the bubble that continues the turn. The calls
+// named in `ending` are the exception and end here. Without carryRunning
+// (the run is over) finish() closes every call.
+function sealLiveTurn(outcome, {carryRunning = false, ending = []} = {}) {
+    const el = document.querySelector('.message.assistant.streaming');
+    const turn = currentLiveTurn();
+    if (!el || !turn || !(turn.hasEntries() || turn.held)) return false;
+    if (carryRunning) {
+        // Only calls that carry on: there is no work done so far to fold.
+        if (!turn.hasSettled(ending)) return false;
+        state.carriedCalls = (state.carriedCalls || []).concat(turn.releaseRunning(ending));
     }
-    
-    // Reset tracking
-    state.lastThinkingStepId = null;
-    state.lastThinkingContent = null;
+    const saved = turn.finish({outcome: outcome || 'worked'});
+    el.classList.remove('streaming');
+    el.classList.add('turn-segment');
+    el.querySelectorAll('.streaming-status, .turn-plan, .turn-progress').forEach(node => node.remove());
+    state.messages.push({
+        role: 'assistant', content: '', segment: true,
+        timestamp: new Date().toISOString(), ...saved,
+    });
+    state.turnStartedAt = Date.now();
+    return true;
+}
+
+// A message is about to join the transcript while a turn is running (the
+// user steers, a progress report or a scheduled result arrives). The work
+// logged so far stays above it as a folded segment, and the turn carries on
+// in a fresh bubble below it. With nothing logged yet, the placeholder is
+// simply moved down by keepStreamingTurnLast().
+//
+// A command that is still running goes down with the turn. `ending` names
+// the calls that stay above instead, because the message is their own.
+function splitLiveTurnForInsert({ending = []} = {}) {
+    if (sealLiveTurn('worked', {carryRunning: true, ending})) state.resumeLiveTurn = true;
+}
+
+// Calls whose visible result is a message in the thread. If that message is
+// inserted while its call is still open (a form waits for the user), the
+// call ends with the work above the message.
+const MESSAGE_CALLS = ['response_to_human', 'report_progress', 'render_html_widget'];
+
+// A live turn is on screen but the server says nothing is running and has
+// nothing left to replay (it restarted, or its event buffer is gone).
+function settleOrphanedLiveTurn() {
+    state.carriedCalls = null;
+    const turn = currentLiveTurn();
+    if (turn && (turn.hasEntries() || turn.held)) {
+        turn.addStatus('This run ended before the page could reconnect to it.');
+        sealLiveTurn('stopped');
+        saveCurrentConversation();
+    } else {
+        removeEmptyStreamingStatusBubble();
+    }
+}
+
+// The final answer often repeats the last thing the model wrote.
+function isSameAsAnswer(note, answer) {
+    const a = String(note || '').trim().toLowerCase();
+    const b = String(answer || '').trim().toLowerCase();
+    if (!a || !b) return false;
+    return a === b || b.includes(a) || a.includes(b) || similarity(a, b) > 0.8;
 }
 
 // Simple similarity check (compare first N characters)
@@ -2431,39 +3205,9 @@ function similarity(str1, str2) {
     return matches / len;
 }
 
-// Add a step item to the steps panel
-function addStepItem(type, icon, title, content, toolName = null) {
-    // Clear empty state if present
-    const emptyState = stepsContainer.querySelector('.steps-empty');
-    if (emptyState) {
-        emptyState.remove();
-    }
-    
-    const stepId = ++state.currentStepId;
-    const time = new Date().toLocaleTimeString();
-    
-    const stepDiv = document.createElement('div');
-    stepDiv.className = `step-item ${type}`;
-    stepDiv.dataset.stepId = stepId;
-    if (toolName) {
-        stepDiv.dataset.toolName = toolName;
-    }
-    
-    stepDiv.innerHTML = `
-        <div class="step-header">
-            <span class="step-icon">${icon}</span>
-            <span class="step-title">${title}</span>
-            <span class="step-time">${time}</span>
-        </div>
-        <div class="step-content">${formatStepContent(content)}</div>
-    `;
-    
-    stepsContainer.appendChild(stepDiv);
-    scrollStepsToBottom();
-}
-
-// ---- Map progress card (driven by `map_progress` WS events from
-// copanion_sdk.report_progress). One card per `label`; updates in place.
+// ---- Progress bars (driven by `map_progress` WS events from
+// copanion_sdk.report_progress). One bar per `label`, updated in place,
+// shown in the running turn just above its status line.
 function renderMapProgress(data) {
     const label = String(data.label || 'progress');
     const progressKey = String(data.progress_id || label);
@@ -2478,70 +3222,57 @@ function renderMapProgress(data) {
             'cancelled', 'canceled'].includes(status)
     );
     if (isTerminal) {
-        if (card) card.remove();
+        if (card) {
+            const host = card.parentElement;
+            card.remove();
+            if (host && host.classList.contains('turn-progress') && !host.children.length) host.remove();
+        }
         return;
     }
 
-    const emptyState = stepsContainer.querySelector('.steps-empty');
-    if (emptyState) emptyState.remove();
-    const time = new Date().toLocaleTimeString();
+    let bubble = document.querySelector('.message.assistant.streaming');
+    if (!bubble) {
+        updateConversationStatus(state.lastStatus || 'Working…');
+        bubble = document.querySelector('.message.assistant.streaming');
+    }
+    let host = bubble.querySelector('.turn-progress');
+    if (!host) {
+        host = document.createElement('div');
+        host.className = 'turn-progress';
+        bubble.insertBefore(host, bubble.querySelector('.streaming-status'));
+    }
     if (!card) {
         card = document.createElement('div');
         card.id = cardId;
-        card.className = 'step-item map-progress';
+        card.className = 'map-progress';
         card.innerHTML = `
-            <div class="step-header">
-                <span class="step-icon">⏳</span>
-                <span class="step-title">${escapeHtml(label)}</span>
-                <span class="step-time"></span>
+            <div class="map-progress-row">
+                <span class="map-progress-label"></span>
+                <span class="map-progress-count" data-role="count"></span>
+                <span class="map-progress-eta" data-role="eta"></span>
             </div>
-            <div class="step-content">
-                <div class="map-progress-row">
-                    <span class="map-progress-count" data-role="count">0 / 0</span>
-                    <span class="map-progress-eta" data-role="eta"></span>
-                </div>
-                <div class="map-progress-bar"><div class="map-progress-fill" data-role="fill" style="width:0%"></div></div>
-                <div class="map-progress-note" data-role="note" style="display:none; margin-top:4px; font-size:0.85em; opacity:0.75; font-family:monospace; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
-            </div>
+            <div class="map-progress-bar"><div class="map-progress-fill" data-role="fill" style="width:0%"></div></div>
+            <div class="map-progress-note" data-role="note" hidden></div>
         `;
-        stepsContainer.appendChild(card);
     }
-    // Re-appending an existing card moves it to the latest position while
-    // preserving one card per label. This keeps active progress visible
-    // even after later tool/action messages have arrived.
-    stepsContainer.appendChild(card);
+    // One bar per label; a bar left in an earlier bubble moves to this one.
+    if (card.parentElement !== host) host.appendChild(card);
 
     const pct = total > 0 ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : 0;
-    const title = card.querySelector('.step-title');
+    const title = card.querySelector('.map-progress-label');
     const fill = card.querySelector('[data-role="fill"]');
     const count = card.querySelector('[data-role="count"]');
     const eta = card.querySelector('[data-role="eta"]');
     const note = card.querySelector('[data-role="note"]');
-    const icon = card.querySelector('.step-icon');
-    const timeEl = card.querySelector('.step-time');
     if (title) title.textContent = label;
-    if (timeEl) timeEl.textContent = time;
     if (fill) fill.style.width = `${pct}%`;
     if (count) count.textContent = `${done} / ${total} (${pct}%)`;
-    if (eta) {
-        if (data.eta_s && data.eta_s > 0) {
-            eta.textContent = `· ETA ${formatEta(data.eta_s)}`;
-        } else {
-            eta.textContent = '';
-        }
-    }
+    if (eta) eta.textContent = data.eta_s && data.eta_s > 0 ? `${formatEta(data.eta_s)} left` : '';
     if (note) {
         const noteText = (data.note || '').toString().trim();
-        if (noteText) {
-            note.textContent = '↳ ' + noteText;
-            note.style.display = '';
-        } else {
-            note.style.display = 'none';
-        }
+        note.textContent = noteText;
+        note.hidden = !noteText;
     }
-    card.classList.remove('map-progress-done');
-    if (icon) icon.textContent = '⏳';
-    scrollStepsToBottom();
 }
 
 function formatEta(seconds) {
@@ -2552,61 +3283,6 @@ function formatEta(seconds) {
     if (h > 0) return `${h}h ${m}m`;
     if (m > 0) return `${m}m ${s}s`;
     return `${s}s`;
-}
-
-// Update tool result in steps panel
-function updateToolResultStep(toolName, output, success) {
-    // Find the last tool-start step with matching tool name
-    const toolSteps = stepsContainer.querySelectorAll('.step-item.tool-start');
-    
-    for (let i = toolSteps.length - 1; i >= 0; i--) {
-        const step = toolSteps[i];
-        if (step.dataset.toolName === toolName) {
-            // Add result step after this one
-            const resultType = success ? 'tool-result' : 'tool-error';
-            const icon = success ? '✓' : '✗';
-            const title = success ? `${toolName} Result` : `${toolName} Failed`;
-            
-            const time = new Date().toLocaleTimeString();
-            const resultDiv = document.createElement('div');
-            resultDiv.className = `step-item ${resultType}`;
-            
-            // Check if the output contains a markdown image (e.g. screenshot results)
-            const hasImage = output && /!\[[^\]]*\]\([^)]+\)/.test(output);
-            let outputHtml;
-            if (hasImage) {
-                // Render images inline instead of as raw text in <pre>
-                outputHtml = formatStepContent(output);
-            } else {
-                outputHtml = `<div class="tool-output"><pre>${truncateOutput(escapeHtml(output), 500)}</pre></div>`;
-            }
-            
-            resultDiv.innerHTML = `
-                <div class="step-header">
-                    <span class="step-icon">${icon}</span>
-                    <span class="step-title">${title}</span>
-                    <span class="step-time">${time}</span>
-                </div>
-                <div class="step-content">
-                    ${outputHtml}
-                </div>
-            `;
-            
-            step.after(resultDiv);
-            break;
-        }
-    }
-}
-
-// Format tool input for display
-function formatToolInput(toolInput) {
-    if (!toolInput) return '';
-    try {
-        const inputStr = typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput, null, 2);
-        return `<div class="tool-input"><pre>${escapeHtml(inputStr)}</pre></div>`;
-    } catch {
-        return '';
-    }
 }
 
 function normalizeInternalUrl(url) {
@@ -2666,47 +3342,10 @@ function fixImageUrl(url) {
     return url;
 }
 
-// Format step content
-function formatStepContent(content) {
-    if (!content) return '';
-    if (content.startsWith('<')) return content; // Already HTML
-    
-    // Apply markdown formatting
-    let formatted = escapeHtml(content);
-    
-    // Images - match ![alt](url) pattern
-    formatted = formatted.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function(match, alt, url) {
-        let unescapedUrl = url.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-        unescapedUrl = fixImageUrl(unescapedUrl);
-        return `<img src="${unescapedUrl}" alt="${alt}" class="step-image" onclick="openImageModal('${unescapedUrl}')" title="Click to enlarge">`;
-    });
-
-    // Links - match [text](url) pattern (after images)
-    formatted = formatted.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(match, text, url) {
-        let unescapedUrl = url.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-        unescapedUrl = normalizeInternalUrl(unescapedUrl);
-        return `<a href="${unescapedUrl}" target="_blank" rel="noopener noreferrer">${text}</a>`;
-    });
-    
-    // Bold
-    formatted = formatted.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    
-    // Italic
-    formatted = formatted.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    
-    // Inline code
-    formatted = formatted.replace(/`([^`]+)`/g, '<code>$1</code>');
-    
-    // Line breaks
-    formatted = formatted.replace(/\n/g, '<br>');
-    
-    return `<p>${formatted}</p>`;
-}
-
 // Escape HTML
 function escapeHtml(text) {
     if (!text) return '';
-    return text
+    return String(text)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
@@ -2717,36 +3356,55 @@ function escapeHtml(text) {
 function removeEmptyStreamingStatusBubble() {
     const assistantMsg = document.querySelector('.message.assistant.streaming');
     if (!assistantMsg) return;
-    const contentDiv = assistantMsg.querySelector('.message-content');
+    // A bubble that already holds a work log is not empty.
+    const turn = currentLiveTurn();
+    if (turn && (turn.hasEntries() || turn.held)) return;
+    const contentDiv = messageBody(assistantMsg);
     const hasContent = contentDiv && (contentDiv.textContent || '').trim();
     if (!hasContent && assistantMsg.querySelector('.streaming-status')) {
+        if (turn) turn.discard();
         assistantMsg.remove();
     }
 }
 
+// Write the status line of a streaming bubble. Only the text changes, so the
+// activity mark keeps animating instead of restarting on every event.
+function setStreamingStatusText(assistantMsg, status) {
+    const statusDiv = assistantMsg.querySelector('.streaming-status');
+    if (!statusDiv) return;
+    let textEl = statusDiv.querySelector('.streaming-text');
+    if (!textEl) {
+        statusDiv.innerHTML = `
+            <div class="streaming-indicator">
+                <div class="streaming-dots" aria-hidden="true">
+                    <span></span><span></span><span></span><span></span>
+                </div>
+                <span class="streaming-text"></span>
+            </div>
+        `;
+        textEl = statusDiv.querySelector('.streaming-text');
+    }
+    textEl.textContent = status;
+}
+
 // Update conversation panel status (streaming indicator)
 function updateConversationStatus(status) {
+    // After Stop the run may still report a step it had under way. The line
+    // keeps saying "Stopping" instead of going back to "Thinking".
+    if (state.stopRequested) status = 'Stopping…';
     let assistantMsg = document.querySelector('.message.assistant.streaming');
     
     if (!assistantMsg) {
         assistantMsg = createMessageElement('assistant', '', true);
         messagesContainer.appendChild(assistantMsg);
         state.isStreaming = true;
+        // Show the calls that are still going at once, not when their
+        // results arrive.
+        adoptCarriedCalls(assistantMsg);
     }
-    
-    const statusDiv = assistantMsg.querySelector('.streaming-status');
-    if (statusDiv) {
-        statusDiv.innerHTML = `
-            <div class="streaming-indicator">
-                <div class="streaming-dots">
-                    <span></span>
-                    <span></span>
-                    <span></span>
-                </div>
-                <span>${status}</span>
-            </div>
-        `;
-    }
+    state.lastStatus = status;
+    state.resumeLiveTurn = false;
+    setStreamingStatusText(assistantMsg, status);
     // Keep the live plan panel attached to the (possibly just-created) bubble.
     renderInlinePlan();
     // Keep the in-progress turn at the very bottom of the chat.
@@ -2754,7 +3412,7 @@ function updateConversationStatus(status) {
 }
 
 // Status icons mirror the interactive CLI plan rendering.
-const PLAN_STATUS_ICONS = { todo: '○', doing: '▶', done: '✓', skipped: '–' };
+const PLAN_STATUS_ICONS = { todo: '○', doing: '●', done: '✓', skipped: '–' };
 
 function buildPlanHtml(plan) {
     const safePlan = plan || {};
@@ -2766,75 +3424,57 @@ function buildPlanHtml(plan) {
         const icon = PLAN_STATUS_ICONS[status] || '○';
         let desc = escapeHtml(String(s.description || ''));
         if (s.result) {
-            desc += ` <span class="plan-result">→ ${escapeHtml(String(s.result))}</span>`;
+            desc += ` <span class="plan-result">${escapeHtml(String(s.result))}</span>`;
         }
         return `<div class="plan-step plan-${status}">`
             + `<span class="plan-icon">${icon}</span>`
             + `<span class="plan-desc">${desc}</span></div>`;
     }).join('');
-    const children = [...state.subagentProgress.values()].slice(-5);
-    const hiddenChildren = Math.max(0, state.subagentProgress.size - children.length);
-    const activeChildren = [...state.subagentProgress.values()]
-        .filter(child => child.status === 'running').length;
+    // Only the subagents still at work; the Activity panel keeps the others.
+    const active = [...state.subagentProgress.values()];
+    const children = active.slice(-5);
+    const more = active.length - children.length;
     const childRows = children.map(child => {
-        const status = ['running', 'completed', 'failed', 'stopped'].includes(child.status)
-            ? child.status : 'running';
-        const icon = status === 'completed' ? '✓' : (status === 'failed' ? '!' : (status === 'stopped' ? '–' : '↳'));
-        let detail = escapeHtml(String(child.phase || 'working'));
+        let detail = escapeHtml(child.phase);
         if (child.activity && child.activity !== child.phase) {
-            detail += ` <span class="subagent-activity">· ${escapeHtml(String(child.activity))}</span>`;
+            detail += `, <span class="subagent-activity">${escapeHtml(child.activity)}</span>`;
         }
-        if (Number.isInteger(child.completed) && Number.isInteger(child.total) && child.total > 0) {
-            detail += ` <span class="subagent-count">· ${child.completed}/${child.total}</span>`;
+        if (child.completed !== null && child.total > 0) {
+            detail += `, <span class="subagent-count">${child.completed}/${child.total}</span>`;
         }
-        return `<div class="turn-subagent subagent-${escapeHtml(status)}">`
-            + `<span class="turn-subagent-icon">${icon}</span>`
-            + `<span class="turn-subagent-label">${escapeHtml(String(child.label || child.childId))}</span>`
+        return `<div class="turn-subagent">`
+            + `<span class="turn-subagent-icon">●</span>`
+            + `<span class="turn-subagent-label">${escapeHtml(child.label)}</span>`
             + `<span class="turn-subagent-detail">${detail}</span></div>`;
     }).join('');
-    const truncationNote = state.subagentProgressTruncated
-        ? `<div class="turn-subagent-more">additional subagents omitted</div>`
-        : '';
     const childBlock = children.length
         ? `<div class="turn-subagents"><div class="turn-subagents-head">`
-            + `<span>Delegated work</span><span>${activeChildren} active</span></div>`
-            + (hiddenChildren ? `<div class="turn-subagent-more">… ${hiddenChildren} other subagent(s)</div>` : '')
-            + truncationNote + childRows + `</div>`
+            + `<span>Delegated work</span><span>${active.length} active</span></div>`
+            + (more ? `<div class="turn-subagent-more">${more} more subagent${more === 1 ? '' : 's'}</div>` : '')
+            + childRows + `</div>`
         : '';
     const planBlock = steps.length
         ? `<div class="turn-plan-head">`
-            + `<span class="turn-plan-title">📋 ${escapeHtml(String(goal))}</span>`
+            + `<span class="turn-plan-title">${escapeHtml(String(goal))}</span>`
             + `<span class="turn-plan-progress">${done}/${steps.length}</span></div>`
             + `<div class="turn-plan-steps">${rows}</div>`
         : '';
     return `${planBlock}${childBlock}`;
 }
 
+// Keeps the subagents that are running; one that has ended leaves the list.
 function updateSubagentProgress(data, render = true) {
     const childId = String(data.child_id || data.label || 'subagent');
-    const record = {
-        childId,
-        label: String(data.label || childId).slice(0, 80),
-        phase: String(data.phase || 'working').slice(0, 120),
-        activity: String(data.activity || '').slice(0, 120),
-        status: ['running', 'completed', 'failed', 'stopped'].includes(data.status)
-            ? data.status : 'running',
-        completed: Number.isInteger(data.completed) ? data.completed : null,
-        total: Number.isInteger(data.total) ? data.total : null,
-    };
-    state.subagentProgress.delete(childId);
-    state.subagentProgress.set(childId, record);
-    while (state.subagentProgress.size > 32) {
-        const terminal = [...state.subagentProgress.entries()]
-            .find(([, value]) => value.status !== 'running');
-        if (!terminal) break;
-        state.subagentProgress.delete(terminal[0]);
-        state.subagentProgressTruncated = true;
-    }
-    while (state.subagentProgress.size > 32) {
-        const oldest = state.subagentProgress.keys().next().value;
-        state.subagentProgress.delete(oldest);
-        state.subagentProgressTruncated = true;
+    if (['completed', 'failed', 'stopped'].includes(data.status)) {
+        state.subagentProgress.delete(childId);
+    } else {
+        state.subagentProgress.set(childId, {
+            label: String(data.label || childId).slice(0, 80),
+            phase: String(data.phase || 'working').slice(0, 120),
+            activity: String(data.activity || '').slice(0, 120),
+            completed: Number.isInteger(data.completed) ? data.completed : null,
+            total: Number.isInteger(data.total) ? data.total : null,
+        });
     }
     if (render) renderInlinePlan();
 }
@@ -2865,15 +3505,22 @@ function renderInlinePlan() {
     planEl.innerHTML = buildPlanHtml(plan);
 }
 
-// Keep the in-progress "progress turn" (the streaming assistant bubble holding
-// the plan panel + spinner) pinned as the LAST turn in the chat, below any
-// progress-update / steering / scheduled messages that arrive mid-task. When
-// the turn finalizes the streaming bubble is replaced in place, so the final
-// message then naturally becomes the last turn.
+// Keep the in-progress turn (the streaming assistant bubble holding the work
+// log, the plan panel and the status line) as the LAST turn in the chat, below
+// any progress-update / steering / scheduled messages that arrive mid-task.
+// If the turn's log was folded away to make room for such a message
+// (splitLiveTurnForInsert), start the bubble that continues it.
 function keepStreamingTurnLast() {
     const streaming = document.querySelector('.message.assistant.streaming');
-    if (streaming && streaming !== messagesContainer.lastElementChild) {
-        messagesContainer.appendChild(streaming);
+    if (streaming) {
+        if (streaming !== messagesContainer.lastElementChild) messagesContainer.appendChild(streaming);
+        return;
+    }
+    if (state.resumeLiveTurn) {
+        state.resumeLiveTurn = false;
+        if (state.isStreaming && !state.waitingForHumanInput) {
+            updateConversationStatus(state.lastStatus || 'Working…');
+        }
     }
 }
 
@@ -2882,48 +3529,113 @@ const COPANION_LOGO_PAIR = `
     <img class="brand-logo brand-logo-light" src="/chat-static/assets/logo-black.png" alt="">
 `;
 
-// Avatar icons - Modern aesthetic design
-const AVATAR_USER = `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <circle cx="12" cy="8" r="5" fill="white"/>
-    <path d="M4 22c0-4.418 3.582-8 8-8s8 3.582 8 8" stroke="white" stroke-width="2.5" fill="none" stroke-linecap="round"/>
-</svg>`;
+const COPY_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></svg>';
+const CHECK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+const COPY_BUTTON_HTML = `<button type="button" class="msg-copy-btn" onclick="copyMessageRaw(this)" title="Copy the reply as Markdown">${COPY_ICON}<span>Copy</span></button>`;
 
-const AVATAR_AI = `<img class="message-logo" src="/chat-static/assets/logo-white.png" alt="">`;
+// The reply's own body. Notes inside the work log share its typography
+// class, so only direct children count.
+function messageBody(el) {
+    return el ? el.querySelector(':scope > .message-content') : null;
+}
 
-// Create a message element
+// Create a message element.
+//
+// Assistant turns have no avatar or name: they are the page's main text. A
+// user message is a quiet bubble on the right. Under each sits a meta row
+// with the time (and, for finished replies, a copy button).
 function createMessageElement(role, content, isStreaming = false, timestamp = null) {
     const messageDiv = document.createElement('div');
     messageDiv.className = `message ${role}${isStreaming ? ' streaming' : ''}`;
     
-    const avatar = role === 'user' ? AVATAR_USER : AVATAR_AI;
-    const roleName = role === 'user' ? 'You' : 'Copanion';
+    const isAssistant = role === 'assistant';
     const timeStr = formatMessageTime(timestamp);
-
-    // Add "Copy" button for non-empty assistant messages
-    const copyBtn = (role === 'assistant' && content && !isStreaming)
-        ? `<button class="msg-copy-btn" onclick="copyMessageRaw(this)" title="Copy raw response">
-               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-               Copy
-           </button>`
-        : '';
+    const copyBtn = (isAssistant && content && !isStreaming) ? COPY_BUTTON_HTML : '';
+    // What the user typed is shown as typed; replies are Markdown.
+    const body = isAssistant ? formatContent(content) : escapeHtml(content);
     
     messageDiv.innerHTML = `
-        <div class="message-header">
-            <div class="message-avatar">${avatar}</div>
-            <span class="message-role">${roleName}</span>
-            <span class="message-time">${timeStr}</span>
-        </div>
-        <div class="message-content">${formatContent(content)}</div>
+        <div class="message-content">${body}</div>
         ${isStreaming ? '<div class="streaming-status"></div>' : ''}
-        ${copyBtn}
+        <div class="message-meta">${copyBtn}<span class="message-time">${timeStr}</span></div>
     `;
 
     // Store raw content for copy
-    if (role === 'assistant' && content) {
+    if (isAssistant && content) {
         messageDiv.dataset.rawContent = content;
     }
     
     return messageDiv;
+}
+
+// Model, reasoning effort and context limits picked in the composer. Empty
+// when the user has not picked any: the server then uses its defaults.
+function modelSelection() {
+    return {
+        ...window.ModelPicker?.payload(),
+        ...window.ContextMeter?.payload(window.ModelPicker?.current()),
+    };
+}
+
+// Name the model that wrote a reply, next to its time.
+function applyModelLabel(messageEl, used) {
+    const meta = messageEl?.querySelector(':scope > .message-meta');
+    const info = used && window.ModelPicker ? window.ModelPicker.describe(used.model, used.effort) : null;
+    if (!meta || !info) return;
+    let label = meta.querySelector('.message-model');
+    if (!label) {
+        label = document.createElement('span');
+        label.className = 'message-model';
+        meta.appendChild(label);
+    }
+    const name = document.createElement('span');
+    name.className = 'message-model-name';
+    name.textContent = info.model;
+    name.title = info.model;    // a long id is cut short on the page
+    label.replaceChildren(name);
+    if (info.effort) {
+        const effort = document.createElement('span');
+        effort.className = 'message-model-effort';
+        effort.textContent = info.effort;
+        label.appendChild(effort);
+    }
+}
+
+// Label a reply that is not an ordinary answer: an error, or a question the
+// agent is waiting on.
+function markMessage(messageEl, kind) {
+    const text = kind === 'error' ? 'Something went wrong' : 'Copanion needs your reply';
+    messageEl.classList.add(kind === 'error' ? 'is-error' : 'needs-reply');
+    let label = messageEl.querySelector('.message-label');
+    if (!label) {
+        label = document.createElement('div');
+        label.className = 'message-label';
+        const contentDiv = messageBody(messageEl);
+        if (contentDiv) contentDiv.before(label);
+        else messageEl.prepend(label);
+    }
+    label.textContent = text;
+}
+
+// Turn a streaming bubble into a finished reply: no status line or live
+// indicators, final text, delivery time and a copy button.
+function settleMessageElement(messageEl, content, deliveredAt, asPlainText = false) {
+    messageEl.classList.remove('streaming');
+    messageEl.querySelectorAll('.streaming-status, .turn-plan, .turn-progress').forEach(node => node.remove());
+    const contentDiv = messageBody(messageEl);
+    if (contentDiv) {
+        if (asPlainText) contentDiv.textContent = content || '';
+        else contentDiv.innerHTML = formatContent(content);
+    }
+    const timeEl = messageEl.querySelector('.message-time');
+    if (timeEl) timeEl.textContent = formatMessageTime(deliveredAt);
+    if (content) {
+        messageEl.dataset.rawContent = content;
+        const meta = messageEl.querySelector('.message-meta');
+        if (meta && !meta.querySelector('.msg-copy-btn')) {
+            meta.insertAdjacentHTML('afterbegin', COPY_BUTTON_HTML);
+        }
+    }
 }
 
 // Copy raw markdown from a message
@@ -2933,99 +3645,41 @@ function copyMessageRaw(btn) {
     if (raw) {
         navigator.clipboard.writeText(raw).then(() => {
             btn.classList.add('copied');
-            btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg> Copied';
+            btn.innerHTML = `${CHECK_ICON}<span>Copied</span>`;
             setTimeout(() => {
                 btn.classList.remove('copied');
-                btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy';
+                btn.innerHTML = `${COPY_ICON}<span>Copy</span>`;
             }, 2000);
-        }).catch(() => showNotification('Failed to copy', 'error'));
+        }).catch(() => showNotification('Could not copy', 'error'));
     }
 }
 
-// Format a timestamp for display in message headers
+// Format a timestamp for the line under a message: the time for today,
+// with the date for older messages. The hour style (12 or 24) follows the
+// browser's locale; the wording stays English like the rest of the page.
 function formatMessageTime(timestamp) {
     const date = timestamp ? new Date(timestamp) : new Date();
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-    const tzShort = date.toLocaleTimeString([], { timeZoneName: 'short' }).split(' ').pop();
-    const dateStr = date.toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
-    const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    return `${dateStr} ${timeStr} ${tzShort}`;
+    if (Number.isNaN(date.getTime())) return '';
+    let hourCycle;
+    try {
+        hourCycle = new Intl.DateTimeFormat(undefined, {hour: 'numeric'}).resolvedOptions().hourCycle;
+    } catch (_) { /* default to the en-US style */ }
+    const timeOptions = {hour: 'numeric', minute: '2-digit'};
+    if (hourCycle) timeOptions.hourCycle = hourCycle;
+    const timeStr = date.toLocaleTimeString('en-US', timeOptions);
+    const now = new Date();
+    if (date.toDateString() === now.toDateString()) return timeStr;
+    const dateOptions = date.getFullYear() === now.getFullYear()
+        ? {month: 'short', day: 'numeric'}
+        : {year: 'numeric', month: 'short', day: 'numeric'};
+    return `${date.toLocaleDateString('en-US', dateOptions)}, ${timeStr}`;
 }
 
-// Format message content (basic markdown support)
+// Format message content as Markdown (see markdown.js).
 function formatContent(content) {
     if (!content) return '';
-    
-    // Escape HTML
-    let formatted = escapeHtml(content);
-    
-    // Images - must be before other formatting to handle URLs correctly
-    formatted = formatted.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function(match, alt, url) {
-        let unescapedUrl = url.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-        unescapedUrl = fixImageUrl(unescapedUrl);
-        return `<img src="${unescapedUrl}" alt="${alt}" class="chat-image" onclick="openImageModal('${unescapedUrl}')" title="Click to enlarge">`;
-    });
-
-    // Links - match [text](url) pattern (must be after images to avoid double-matching)
-    formatted = formatted.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(match, text, url) {
-        let unescapedUrl = url.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-        unescapedUrl = normalizeInternalUrl(unescapedUrl);
-        return `<a href="${unescapedUrl}" target="_blank" rel="noopener noreferrer">${text}</a>`;
-    });
-    
-    // Code blocks
-    formatted = formatted.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>');
-
-    // Tables: detect consecutive lines with | separators
-    formatted = formatted.replace(/((?:^\|.+\|$\n?){2,})/gm, function(table) {
-        const rows = table.trim().split('\n').filter(r => r.trim());
-        if (rows.length < 2) return table;
-        let out = '<div class="table-wrap"><table>';
-        let inBody = false;
-        rows.forEach((row, i) => {
-            if (/^\|[\s\-:|\u2010-\u2015]+\|$/.test(row)) {
-                // Separator row — switch from thead to tbody
-                if (!inBody) { out += '</thead><tbody>'; inBody = true; }
-                return;
-            }
-            const cells = row.split('|').filter((c, idx, arr) => idx > 0 && idx < arr.length - 1);
-            if (i === 0) {
-                out += '<thead><tr>' + cells.map(c => `<th>${c.trim()}</th>`).join('') + '</tr>';
-            } else {
-                if (!inBody) { out += '</thead><tbody>'; inBody = true; }
-                out += '<tr>' + cells.map(c => `<td>${c.trim()}</td>`).join('') + '</tr>';
-            }
-        });
-        if (inBody) out += '</tbody>';
-        out += '</table></div>';
-        return out;
-    });
-
-    // Headings (#### before ### before ## before #)
-    formatted = formatted.replace(/^#### (.+)$/gm, '<h4>$1</h4>');
-    formatted = formatted.replace(/^### (.+)$/gm, '<h3>$1</h3>');
-    formatted = formatted.replace(/^## (.+)$/gm, '<h2>$1</h2>');
-    formatted = formatted.replace(/^# (.+)$/gm, '<h1>$1</h1>');
-
-    // Horizontal rules
-    formatted = formatted.replace(/^---$/gm, '<hr>');
-
-    // Blockquotes
-    formatted = formatted.replace(/^&gt; (.+)$/gm, '<blockquote>$1</blockquote>');
-    
-    // Inline code
-    formatted = formatted.replace(/`([^`]+)`/g, '<code>$1</code>');
-    
-    // Bold
-    formatted = formatted.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    
-    // Italic
-    formatted = formatted.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    
-    // Line breaks
-    formatted = formatted.replace(/\n/g, '<br>');
-    
-    return formatted;
+    if (typeof window.renderMarkdown === 'function') return window.renderMarkdown(content);
+    return escapeHtml(content).replace(/\n/g, '<br>');
 }
 
 // Open image in a modal for full-size viewing
@@ -3036,9 +3690,12 @@ function openImageModal(imageUrl) {
         modal = document.createElement('div');
         modal.id = 'imageModal';
         modal.className = 'image-modal';
+        modal.setAttribute('role', 'dialog');
+        modal.setAttribute('aria-modal', 'true');
+        modal.setAttribute('aria-label', 'Picture');
         modal.innerHTML = `
             <div class="image-modal-content">
-                <span class="image-modal-close" onclick="closeImageModal()">&times;</span>
+                <button type="button" class="image-modal-close" onclick="closeImageModal()" aria-label="Close picture">&times;</button>
                 <img id="modalImage" src="" alt="Full size image">
             </div>
         `;
@@ -3053,15 +3710,94 @@ function openImageModal(imageUrl) {
     }
     
     document.getElementById('modalImage').src = imageUrl;
+    if (!imageModalShown()) popupOpeners.set(modal, document.activeElement);
     modal.style.display = 'flex';
+    modal.querySelector('.image-modal-close').focus();
 }
 
 // Close image modal
 function closeImageModal() {
+    const modal = imageModalShown();
+    if (!modal) return;
+    modal.style.display = 'none';
+    returnPopupFocus(modal);
+}
+
+// ==================== Popups over the page ====================
+// The enlarged picture and the token usage dialog are plain elements laid
+// over the page. (The delete confirmation and the evidence viewer are native
+// <dialog>s, which do all of this by themselves.) Each takes focus when it
+// opens, keeps Tab inside while it is open, and on closing gives focus back
+// to what had it before.
+
+const popupOpeners = new Map();   // popup -> the element that had focus when it opened
+
+function imageModalShown() {
     const modal = document.getElementById('imageModal');
-    if (modal) {
-        modal.style.display = 'none';
+    return modal && getComputedStyle(modal).display !== 'none' ? modal : null;
+}
+
+function tokenUsageShown() {
+    const overlay = document.getElementById('tokenModalOverlay');
+    return overlay && overlay.classList.contains('active') ? overlay : null;
+}
+
+// The picture is drawn over the dialog when both are open.
+function topPopup() {
+    return imageModalShown() || tokenUsageShown();
+}
+
+function returnPopupFocus(popup) {
+    const opener = popupOpeners.get(popup);
+    popupOpeners.delete(popup);
+    if (opener && opener !== document.body && opener.isConnected && typeof opener.focus === 'function') {
+        opener.focus({preventScroll: true});
     }
+}
+
+// Escape closes one thing, whatever is on top: the picture, then the token
+// usage dialog, then the attached-files popover.
+function closeTopPopup() {
+    if (document.querySelector('dialog[open]')) return false;   // closes itself
+    if (imageModalShown()) closeImageModal();
+    else if (tokenUsageShown()) closeTokenUsage();
+    else if (state._filesUi && state._filesUi.drawerOpen) closeFilesDrawer();
+    else return false;
+    return true;
+}
+
+// The controls Tab stops at inside a popup, in order.
+function popupStops(popup) {
+    return [...popup.querySelectorAll('button, select, input, textarea, a[href]')]
+        .filter(el => !el.disabled && el.getClientRects().length);
+}
+
+function setupPopupKeys() {
+    document.addEventListener('keydown', (e) => {
+        if (e.defaultPrevented) return;
+        if (e.key === 'Escape') {
+            if (closeTopPopup()) e.preventDefault();
+            return;
+        }
+        if (e.key !== 'Tab') return;
+        // Tab goes round the controls of the open popup and nowhere else.
+        const popup = topPopup();
+        if (!popup || document.querySelector('dialog[open]')) return;
+        const stops = popupStops(popup);
+        if (!stops.length) return;
+        e.preventDefault();
+        const at = stops.indexOf(document.activeElement);
+        const next = e.shiftKey ? (at <= 0 ? stops.length - 1 : at - 1) : (at + 1) % stops.length;
+        stops[next].focus();
+    });
+    // Focus sent elsewhere while a popup is open (the page focuses the
+    // message box when a run ends) comes back to the popup.
+    document.addEventListener('focusin', (e) => {
+        const popup = topPopup();
+        if (!popup || popup.contains(e.target) || document.querySelector('dialog[open]')) return;
+        const home = popup.querySelector('[tabindex="-1"]') || popupStops(popup)[0];
+        if (home) home.focus();
+    });
 }
 
 // Truncate long output
@@ -3071,20 +3807,35 @@ function truncateOutput(output, maxLength) {
     return output.substring(0, maxLength) + '\n... (truncated)';
 }
 
-// Finish assistant message - only show final result in conversation
-function finishAssistantMessage(content, steps, toolCalls) {
+// What a turn ran on. The event that ends the turn says; the start of the
+// turn said so too, but a page reloaded during the turn, or showing another
+// conversation when it started, was not there for that.
+function turnModelFrom(data) {
+    if (data && data.model) {
+        return {model: String(data.model), effort: String(data.reasoning_effort || '')};
+    }
+    return state.turnModel;
+}
+
+// Finish the running turn: fold its work log and show the answer under it.
+function finishAssistantMessage(content, steps, toolCalls, options = {}) {
+    // Calls carried over from a split that have no bubble yet end with the turn.
+    if (state.carriedCalls && state.carriedCalls.length) liveTurn();
     let assistantMsg = document.querySelector('.message.assistant.streaming');
     const deliveredAt = new Date().toISOString();
+    const outcome = options.outcome || 'worked';
+    let saved = null;
 
-    // A streaming placeholder is created near the start of the run. If the
-    // user steers the task, or a scheduled result arrives while the agent is
-    // still working, those newer transcript messages are appended after that
-    // placeholder. In that case, finalizing the old placeholder in place makes
-    // the completed answer appear before messages that happened earlier. Drop
-    // the stale placeholder and append the final result at the chronological
-    // end of the chat instead.
+    // The streaming bubble normally sits last (keepStreamingTurnLast). If
+    // newer transcript messages ended up after it anyway, finalizing it in
+    // place would put the answer before messages that happened earlier: keep
+    // its log where it is and append the answer at the chronological end.
     if (assistantMsg && assistantMsg.nextElementSibling) {
-        assistantMsg.remove();
+        if (!sealLiveTurn(outcome)) {
+            const stale = currentLiveTurn();
+            if (stale) stale.discard();
+            assistantMsg.remove();
+        }
         assistantMsg = null;
     }
     
@@ -3092,99 +3843,188 @@ function finishAssistantMessage(content, steps, toolCalls) {
         assistantMsg = createMessageElement('assistant', content, false, deliveredAt);
         messagesContainer.appendChild(assistantMsg);
     } else {
-        assistantMsg.classList.remove('streaming');
-        
-        // Remove streaming status
-        const statusDiv = assistantMsg.querySelector('.streaming-status');
-        if (statusDiv) {
-            statusDiv.remove();
+        const turn = currentLiveTurn();
+        if (turn) {
+            // The last thing the model wrote is usually the answer itself.
+            turn.settleAgainst(content, isSameAsAnswer);
+            if (turn.hasEntries()) saved = turn.finish({outcome});
+            else turn.discard();
         }
-        // Remove the live plan panel — it was an in-progress indicator.
-        const planEl = assistantMsg.querySelector('.turn-plan');
-        if (planEl) {
-            planEl.remove();
-        }
-        
-        // Set the final content
-        const contentDiv = assistantMsg.querySelector('.message-content');
-        contentDiv.innerHTML = formatContent(content);
-
         // The streaming bubble was created when the agent started working.
         // Once the reply is delivered, show the delivery time in chat history.
-        const timeEl = assistantMsg.querySelector('.message-time');
-        if (timeEl) {
-            timeEl.textContent = formatMessageTime(deliveredAt);
-        }
-
-        // Add Copy button for completed assistant messages
-        if (content) {
-            assistantMsg.dataset.rawContent = content;
-            const btn = document.createElement('button');
-            btn.className = 'msg-copy-btn';
-            btn.title = 'Copy raw response';
-            btn.onclick = function() { copyMessageRaw(btn); };
-            btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy';
-            assistantMsg.appendChild(btn);
-        }
+        settleMessageElement(assistantMsg, content, deliveredAt);
     }
+    const used = options.used || state.turnModel;
+    applyModelLabel(assistantMsg, used);
     
     // Add message to state
     state.messages.push({
         role: 'assistant',
         content: content,
-        timestamp: deliveredAt
+        timestamp: deliveredAt,
+        ...(used ? {model: used.model, effort: used.effort} : {}),
+        ...(saved || {})
     });
+    state.turnModel = null;
+    state.turnStartedAt = null;
+    state.lastStatus = '';
+    state.resumeLiveTurn = false;
     
     // Save conversation to history after each assistant response
     saveCurrentConversation();
+    // Offer the files this turn produced under the reply.
+    attachTurnFiles(assistantMsg, state.messages[state.messages.length - 1]);
     
     state.isStreaming = false;
     messageInput.focus();
 }
 
+// The server echoes what a user sends (a task, guidance for the running
+// task) to everyone watching the conversation. In the tab that sent it the
+// message is already in the thread, marked as waiting for that echo: settle
+// it and report that nothing needs drawing. Anywhere else (another tab,
+// another device, this tab after it took over a copy without the message)
+// there is no such message and the caller draws it.
+function claimOwnMessage(text, kind, seq, turnId) {
+    const settle = message => {
+        delete message.awaitingEcho;
+        if (typeof seq === 'number') message.echoed = seq;
+        if (turnId) message.turnId = turnId;
+        return true;
+    };
+    const users = state.messages.filter(m => m && m.role === 'user');
+    const waiting = users.find(m => m.awaitingEcho === kind && m.content === text);
+    if (waiting) return settle(waiting);
+    // Conversations saved before messages were marked: the last thing the
+    // user said, if it reads the same and nothing has settled it yet.
+    const last = users[users.length - 1];
+    if (last && last.content === text && !last.awaitingEcho
+            && last.echoed === undefined && !last.answersQuestion) {
+        return settle(last);
+    }
+    return false;
+}
+
+// A run started from another tab or device has reached this one.
+function followRunStartedElsewhere() {
+    clearStepsPanel();
+    state.currentPlan = null;
+    state.currentTurnStep = null;
+    state.waitingForHumanInput = false;
+    state.pendingQuestionId = '';
+    state.stopRequested = false;
+    state.isStreaming = true;
+    setActionButtonStop();
+    updateStepsStatus('running', 'Running');
+    updateConversationStatus('Starting…');
+}
+
+// Guidance for the running task, as a message in the thread. The work logged
+// so far stays above it; the turn carries on below.
+function showSteerMessage(content, {timestamp = null, echoed, awaitingEcho} = {}) {
+    const at = timestamp || new Date().toISOString();
+    splitLiveTurnForInsert();
+    messagesContainer.appendChild(createMessageElement('user', content, false, at));
+    state.messages.push({
+        role: 'user', content, timestamp: at, steer: true,
+        ...(awaitingEcho ? {awaitingEcho} : {}),
+        ...(typeof echoed === 'number' ? {echoed} : {}),
+    });
+    saveCurrentConversation();
+    // Keep the in-progress turn below the steering message.
+    keepStreamingTurnLast();
+}
+
 // Handle a result delivered from a background scheduled task
 // Handle ask_human: show the agent's question in the main chat and activate
 // the main input box so the user can respond naturally.
-function handleAskHuman(question) {
-    console.log('Agent is asking for human input:', question);
-    const deliveredAt = new Date().toISOString();
+//
+// The server keeps the question open until someone answers it and says so
+// again to every client that subscribes meanwhile (`pending: true`): after a
+// reload, after a look at another conversation, in a second tab. The question
+// is then already in the saved transcript, and only the waiting state has to
+// come back.
+function handleAskHuman(data) {
+    const questionId = String(data.question_id || '');
+    const text = String(data.question || '');
+    const shown = !!questionId && state.messages.some(m => m.askHuman && m.questionId === questionId);
+    const answered = !!questionId && state.messages.some(m => m.role === 'user' && m.answersQuestion === questionId);
+    // A replay of a question this transcript has already answered; the
+    // events that follow it carry on from there.
+    if (answered && !data.pending) return;
 
-    // Show in steps panel
-    addStepItem('ask-human', '🙋', 'Agent Needs Input', question);
-
-    // Finalize the current streaming assistant message with the question.
-    // This replaces the "Step X/Y" indicator with the actual question text.
-    let assistantMsg = document.querySelector('.message.assistant.streaming');
-    if (assistantMsg) {
-        assistantMsg.classList.remove('streaming');
-        const statusDiv = assistantMsg.querySelector('.streaming-status');
-        if (statusDiv) statusDiv.remove();
-        const contentDiv = assistantMsg.querySelector('.message-content');
-        contentDiv.innerHTML = formatContent('🙋 **Agent needs your input:**\n\n' + question);
-        const timeEl = assistantMsg.querySelector('.message-time');
-        if (timeEl) {
-            timeEl.textContent = formatMessageTime(deliveredAt);
+    if (!shown) {
+        const deliveredAt = new Date().toISOString();
+        // The question closes this stretch of work: fold the log above it. The
+        // turn carries on in a new bubble once the user has answered.
+        let assistantMsg = document.querySelector('.message.assistant.streaming');
+        let saved = null;
+        if (assistantMsg) {
+            const turn = currentLiveTurn();
+            if (turn && (turn.hasEntries() || turn.held)) saved = turn.finish({outcome: 'worked'});
+            else if (turn) turn.discard();
+            settleMessageElement(assistantMsg, text, deliveredAt);
+        } else {
+            // No streaming message — create a fresh assistant message
+            assistantMsg = createMessageElement('assistant', text, false, deliveredAt);
+            messagesContainer.appendChild(assistantMsg);
         }
+        markMessage(assistantMsg, 'ask');
+        state.messages.push({
+            role: 'assistant', content: text, timestamp: deliveredAt, askHuman: true,
+            ...(questionId ? {questionId} : {}),
+            ...(saved || {})
+        });
+        saveCurrentConversation();
     } else {
-        // No streaming message — create a fresh assistant message
-        assistantMsg = createMessageElement(
-            'assistant',
-            '🙋 **Agent needs your input:**\n\n' + question,
-            false,
-            deliveredAt,
-        );
-        messagesContainer.appendChild(assistantMsg);
+        // The question is on screen. Re-subscribing put a "Working…" bubble
+        // under it, which no longer applies: the run is waiting for the user.
+        removeEmptyStreamingStatusBubble();
     }
 
     // Enable the main input box for the user's response
+    state.pendingQuestionId = questionId;
     state.isStreaming = false;
     state.waitingForHumanInput = true;
     setActionButtonSend();
     updateStepsStatus('idle', 'Waiting for your input');
-    messageInput.placeholder = 'Type your response to the agent... (Enter to send; Shift/Option+Enter for newline)';
-    messageInput.focus();
+    messageInput.placeholder = PLACEHOLDER.reply;
+    // A question that arrives is the next thing to act on; one that is only
+    // being restored should not pull the focus away from what the user is doing.
+    if (!data.pending) messageInput.focus();
 
-    scrollToBottom();
+    if (!shown) scrollToBottom();
+}
+
+// The server's word that a question has been answered. In the tab that sent
+// the answer this changes nothing. Another client watching the conversation
+// (a second tab, or this one catching up after a reload) shows the reply and
+// goes back to following the run.
+function handleQuestionAnswered(data) {
+    const questionId = String(data.question_id || '');
+    const known = !!questionId && state.messages.some(m => m.role === 'user' && m.answersQuestion === questionId);
+    if (!known) {
+        const reply = String(data.response || '');
+        const timestamp = new Date().toISOString();
+        splitLiveTurnForInsert();
+        messagesContainer.appendChild(createMessageElement('user', reply, false, timestamp));
+        state.messages.push({
+            role: 'user', content: reply, timestamp,
+            ...(questionId ? {answersQuestion: questionId} : {}),
+        });
+        saveCurrentConversation();
+        keepStreamingTurnLast();
+        scrollToBottom();
+    }
+    if (state.waitingForHumanInput && (!state.pendingQuestionId || state.pendingQuestionId === questionId)) {
+        state.waitingForHumanInput = false;
+        state.pendingQuestionId = '';
+        state.isStreaming = true;
+        if (!state.turnStartedAt) state.turnStartedAt = Date.now();
+        setActionButtonStop();
+        updateStepsStatus('running', 'Resuming...');
+        updateConversationStatus('Working…');
+    }
 }
 
 function handleScheduledResult(data) {
@@ -3202,20 +4042,22 @@ function handleScheduledResult(data) {
     const status = data.status || 'success';
     const isError = status !== 'success';
 
-    let headerLine = `📅 **Scheduled Task: ${taskName}**`;
+    let headerLine = `**Scheduled task: ${taskName}**`;
     if (executedAt) {
-        headerLine += `\n_Executed at: ${executedAt}_`;
+        headerLine += `\n_Ran at ${executedAt}_`;
     }
     if (isError) {
-        headerLine += `\n⚠️ Status: ${status}`;
+        headerLine += `\nStatus: ${status}`;
         if (data.error) {
-            headerLine += ` — ${data.error}`;
+            headerLine += ` (${data.error})`;
         }
     }
 
     const fullContent = headerLine + '\n\n' + (data.content || '(No result content)');
 
-    // Create a new assistant message bubble
+    // Create a new assistant message bubble (below the work logged so far,
+    // if a task is running)
+    splitLiveTurnForInsert();
     const msgEl = createMessageElement('assistant', fullContent, false);
     messagesContainer.appendChild(msgEl);
 
@@ -3313,7 +4155,7 @@ function handleHumanResponse(data) {
             msgEl.classList.add('progress-message');
         }
     } else {
-        const contentDiv = msgEl.querySelector('.message-content');
+        const contentDiv = messageBody(msgEl);
         if (contentDiv) contentDiv.innerHTML = formatContent(content);
     }
 
@@ -3328,15 +4170,19 @@ function handleHumanResponse(data) {
         linkWrap.className = 'report-download';
         linkWrap.innerHTML =
             `<a href="${url}" download="${escapeHtml(name)}" ` +
-            `title="Download the full progress report">📄 Download full report` +
+            `title="Download the full progress report">Download full report` +
             ` <span class="report-download-name">${escapeHtml(name)}</span></a>`;
         const panel = msgEl.querySelector('.progress-card-panel');
-        const contentDiv = msgEl.querySelector('.message-content');
+        const contentDiv = messageBody(msgEl);
         if (panel) panel.appendChild(linkWrap);
         else if (contentDiv) contentDiv.appendChild(linkWrap);
     }
 
-    if (!isUpdate) messagesContainer.appendChild(msgEl);
+    if (!isUpdate) {
+        // A new report goes below the work logged so far.
+        splitLiveTurnForInsert({ending: MESSAGE_CALLS});
+        messagesContainer.appendChild(msgEl);
+    }
 
     if (card?.id) {
         if (existingStateMessage) {
@@ -3468,6 +4314,7 @@ function handleIaiWidget(data) {
         return;
     }
     messagesContainer.querySelector('.welcome-message')?.remove();
+    const hadLiveTurn = !!document.querySelector('.message.assistant.streaming');
     let message = state.messages.find(item => item.iaiWidget?.widget_id === widget.widget_id
         && item.iaiWidget.invocation_id === widget.invocation_id
         && item.widgetStreamId === data.stream_id);
@@ -3487,6 +4334,8 @@ function handleIaiWidget(data) {
             return;
         }
     } else {
+        // The form goes below the work logged so far.
+        splitLiveTurnForInsert({ending: MESSAGE_CALLS});
         message = {
             role: 'assistant', content: widget.title, timestamp: new Date().toISOString(),
             iaiWidget: widget, widgetResult: null, widgetStreamId: data.stream_id,
@@ -3497,7 +4346,7 @@ function handleIaiWidget(data) {
     messagesContainer.appendChild(element);
     renderIaiWidget(element, message);
     updateStepsStatus('idle', 'Waiting for your widget response');
-    if (document.querySelector('.message.assistant.streaming')) {
+    if (hadLiveTurn) {
         updateConversationStatus('Waiting for your widget response');
     }
     saveCurrentConversation();
@@ -3708,6 +4557,8 @@ function buildProgressWidgetDocument(widgetId, generated, display, actions, stee
         window.dismissWidget = function(note) {
             parent.postMessage({type:'iai_widget_return', widgetId:${widgetIdJson}, action:'dismiss', values:{}, freeform_note:String(note || '')}, '*');
         };
+        // A pinch over this frame must not zoom the whole app (see zoom.js).
+        window.addEventListener('wheel', event => { if (event.ctrlKey) event.preventDefault(); }, {passive: false});
         window.progressActionsEnabled = true;
         window.openProgressEvidence = function(path) {
             parent.postMessage({type:'iai_progress_evidence', widgetId:${widgetIdJson}, path:String(path || '')}, '*');
@@ -3927,7 +4778,7 @@ function renderProgressCard(msgEl, card) {
     if (!panel) {
         panel = document.createElement('section');
         panel.className = 'progress-card-panel';
-        const contentDiv = msgEl.querySelector('.message-content');
+        const contentDiv = messageBody(msgEl);
         if (contentDiv) contentDiv.insertAdjacentElement('afterend', panel);
         else msgEl.appendChild(panel);
     }
@@ -4020,7 +4871,7 @@ function openProgressEvidenceDialog(sessionId, reportId, path) {
     note.className = 'progress-evidence-source';
     const badge = document.createElement('span');
     badge.className = 'progress-evidence-badge';
-    badge.textContent = 'Frozen · Read only';
+    badge.textContent = 'Frozen, read only';
     note.append(badge);
     const viewport = document.createElement('div');
     viewport.className = 'progress-evidence-scroll';
@@ -4107,26 +4958,38 @@ function updateProgressActionState(data) {
             : 'Generating detailed report...');
 }
 
-// Show error in conversation
+// Show an error in the conversation. The work logged before it stays, folded.
 function showError(errorMessage) {
-    let assistantMsg = document.querySelector('.message.assistant.streaming');
+    const text = String(errorMessage || 'The task failed.');
     const deliveredAt = new Date().toISOString();
-    
+    if (state.carriedCalls && state.carriedCalls.length) liveTurn();
+    let assistantMsg = document.querySelector('.message.assistant.streaming');
+    let saved = null;
+
     if (assistantMsg) {
-        assistantMsg.classList.remove('streaming');
-        
-        const statusDiv = assistantMsg.querySelector('.streaming-status');
-        if (statusDiv) {
-            statusDiv.remove();
-        }
-        
-        const contentDiv = assistantMsg.querySelector('.message-content');
-        contentDiv.innerHTML = `<span style="color: var(--error-color);">❌ Error: ${escapeHtml(errorMessage)}</span>`;
-        const timeEl = assistantMsg.querySelector('.message-time');
-        if (timeEl) {
-            timeEl.textContent = formatMessageTime(deliveredAt);
-        }
+        const turn = currentLiveTurn();
+        if (turn && (turn.hasEntries() || turn.held)) saved = turn.finish({outcome: 'failed'});
+        else if (turn) turn.discard();
+        settleMessageElement(assistantMsg, text, deliveredAt, true);
+    } else if (state.messages.length === 0) {
+        // Nothing on screen to attach it to.
+        showNotification(text, 'error');
+        setActionButtonSend();
+        return;
+    } else {
+        assistantMsg = createMessageElement('assistant', '', false, deliveredAt);
+        settleMessageElement(assistantMsg, text, deliveredAt, true);
+        messagesContainer.appendChild(assistantMsg);
     }
+    markMessage(assistantMsg, 'error');
+    state.messages.push({
+        role: 'assistant', content: text, timestamp: deliveredAt, error: true,
+        ...(saved || {})
+    });
+    state.turnModel = null;
+    state.turnStartedAt = null;
+    state.resumeLiveTurn = false;
+    saveCurrentConversation();
     
     setActionButtonSend();
 }
@@ -4142,10 +5005,20 @@ async function sendMessage() {
     // When the agent is waiting for user input via ask_human, the next
     // message from the user is sent as a response, not a new task.
     if (state.waitingForHumanInput) {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+            // The answer cannot reach the run. It stays in the box, to be
+            // sent after reconnecting; the question is still open then.
+            showNotification('Reconnect before replying to Copanion', 'error');
+            return;
+        }
         // Add the user's answer to the chat
+        const questionId = state.pendingQuestionId;
         const userMessage = createMessageElement('user', content);
         messagesContainer.appendChild(userMessage);
-        state.messages.push({ role: 'user', content: content, timestamp: new Date().toISOString() });
+        state.messages.push({
+            role: 'user', content: content, timestamp: new Date().toISOString(),
+            ...(questionId ? {answersQuestion: questionId} : {}),
+        });
 
         // Persist immediately — if the WS dies before the agent emits
         // its next event, the user's reply is still in the localStorage
@@ -4154,31 +5027,34 @@ async function sendMessage() {
 
         // Clear input and restore placeholder
         messageInput.value = '';
-        messageInput.placeholder = 'Type your message... (Enter to send; Shift/Option+Enter for newline)';
+        messageInput.placeholder = PLACEHOLDER.idle;
         autoResizeTextarea();
 
         // Send response via WebSocket
-        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-            state.ws.send(JSON.stringify({
-                type: 'ask_human_response',
-                response: content,
-            }));
-        }
-
-        // Update steps panel
-        addStepItem('ask-human', '✅', 'User Responded', content.substring(0, 200));
+        state.ws.send(JSON.stringify({
+            type: 'ask_human_response',
+            response: content,
+            session_id: state.sessionId,
+            ...(questionId ? {question_id: questionId} : {}),
+        }));
 
         // Resume streaming state — the agent will continue execution
         state.waitingForHumanInput = false;
+        state.pendingQuestionId = '';
         state.isStreaming = true;
+        state.turnStartedAt = Date.now();
         setActionButtonStop();
         updateStepsStatus('running', 'Resuming...');
+        updateConversationStatus('Working…');
 
         scrollToBottom(true);
         return;
     }
 
     if (state.isStreaming) {
+        // A run that is being stopped takes no steering; the text stays in
+        // the box and can be sent once the run has ended.
+        if (state.stopRequested) return;
         sendSteerMessage(content);
         return;
     }
@@ -4189,23 +5065,25 @@ async function sendMessage() {
         welcomeMessage.remove();
     }
     
-    // Clear steps panel for new message
-    clearStepsPanel();
     // Reset per-turn live indicators so a new task never shows a stale
     // plan / step from the previous one.
+    clearStepsPanel();
     state.currentPlan = null;
     state.currentTurnStep = null;
     state.subagentProgress.clear();
-    state.subagentProgressTruncated = false;
+    beginTurnFiles();
     
     // Add user message
     const userMessage = createMessageElement('user', content);
+    window.MessageEdit?.offer(userMessage);
     messagesContainer.appendChild(userMessage);
     
     state.messages.push({
         role: 'user',
         content: content,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
+        // Until the server echoes the task back (see claimOwnMessage).
+        awaitingEcho: 'task'
     });
 
     // Save the conversation NOW — before sending to the server. Long
@@ -4226,22 +5104,27 @@ async function sendMessage() {
     
     // Mark as streaming and switch to stop button
     state.isStreaming = true;
+    state.turnStartedAt = Date.now();
     setActionButtonStop();
+    updateStepsStatus('running', 'Running');
+    // Show the turn right away; the first server event may take a moment.
+    updateConversationStatus('Starting…');
     
     // Send via WebSocket if connected
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
         console.log('Sending message with session ID:', state.sessionId);
         state.ws.send(JSON.stringify({ 
             task: content,
-            session_id: state.sessionId  // Include session ID for file access
+            session_id: state.sessionId,  // Include session ID for file access
+            ...modelSelection()
         }));
     } else {
         // WebSocket not open. The HTTP /run endpoint blocks without
         // streaming, which is exactly what produces the "Sending request
         // via HTTP..." stuck-panel symptom users complain about. Push
         // hard on reconnecting before we resort to it.
-        addStepItem('status', '⏳', 'Reconnecting',
-            'WebSocket disconnected — attempting to reconnect before sending...');
+        updateConversationStatus('Reconnecting…');
+        const sessionId = state.sessionId;
         let reconnected = false;
         for (let attempt = 1; attempt <= 6 && !reconnected; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 1000));
@@ -4255,21 +5138,33 @@ async function sendMessage() {
                 connectWebSocket();
             }
         }
+        if (state.sessionId !== sessionId) {
+            // The user moved on to another conversation, which must not get
+            // this message.
+            showNotification('Your last message was not sent. Open its conversation to send it again.', 'warning');
+            return;
+        }
         if (reconnected) {
             console.log('WebSocket reconnected, sending via WS');
-            addStepItem('status', '✅', 'Reconnected',
-                'WebSocket back online — sending request');
+            // The subscribe sent on reconnect reported "nothing running".
+            state.isStreaming = true;
+            setActionButtonStop();
+            updateConversationStatus('Starting…');
             state.ws.send(JSON.stringify({
                 task: content,
-                session_id: state.sessionId
+                session_id: state.sessionId,
+                ...modelSelection()
             }));
         } else {
             // True fallback to non-streaming HTTP. Warn the user explicitly
             // — agent.run() blocks until the entire task is done so the
             // steps panel will not update in the meantime.
             console.warn('WebSocket still not connected, falling back to HTTP');
-            addStepItem('status', '⚠️', 'No streaming',
-                'WebSocket unavailable — using HTTP fallback. Steps panel will NOT update until the task completes (this can take minutes for long tasks).');
+            showNotification('Live updates are unavailable. The answer will appear when the task finishes.', 'info');
+            // Nothing is echoed back on this path.
+            state.messages.forEach(m => {
+                if (m.awaitingEcho === 'task' && m.content === content) delete m.awaitingEcho;
+            });
             setActionButtonSend();
             await sendMessageHTTP(content);
         }
@@ -4295,7 +5190,7 @@ function appendReportReference(messageEl, reference) {
             .find(node => node.dataset.progressId === reference.id);
         report?.scrollIntoView({behavior: 'smooth', block: 'start'});
     });
-    messageEl.querySelector('.message-content').before(tag);
+    messageBody(messageEl).before(tag);
 }
 
 function receiveReportSteering(data) {
@@ -4306,6 +5201,7 @@ function receiveReportSteering(data) {
         timestamp: new Date((data.received_at || Date.now() / 1000) * 1000).toISOString(),
         steeringId: data.steering_id, reportReference: data.report_reference,
     };
+    splitLiveTurnForInsert();
     const element = createMessageElement('user', message.content, false, message.timestamp);
     appendReportReference(element, message.reportReference);
     messagesContainer.appendChild(element);
@@ -4313,51 +5209,39 @@ function receiveReportSteering(data) {
     saveCurrentConversation();
     keepStreamingTurnLast();
     if (!data.replayed) {
-        addStepItem('status', '↪', 'Steer queued', data.message.substring(0, 200));
         updateStepsStatus('running', 'Steer queued');
         scrollToBottom(true);
     }
 }
 
 function sendSteerMessage(content) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        // The guidance cannot reach the run. It stays in the box, to be sent
+        // after reconnecting, and the thread shows nothing that was not said.
+        showNotification('Reconnect before steering this task', 'error');
+        return;
+    }
     // Steering is a live amendment to the current task, not a new task.
     // Keep it in the transcript so refresh/reconnect preserves what the user
     // asked Copanion to change while work was in progress.
-    const userMessage = createMessageElement('user', content);
-    messagesContainer.appendChild(userMessage);
-    state.messages.push({
-        role: 'user',
-        content: content,
-        timestamp: new Date().toISOString()
-    });
-    saveCurrentConversation();
+    showSteerMessage(content, {awaitingEcho: 'steer'});
 
     messageInput.value = '';
     autoResizeTextarea();
-    // Keep the in-progress turn below the user's steering message.
-    keepStreamingTurnLast();
     scrollToBottom(true);
 
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-        state.ws.send(JSON.stringify({
-            type: 'steer',
-            message: content,
-            session_id: state.sessionId
-        }));
-        addStepItem('status', '↪', 'Steering', content.substring(0, 200));
-        updateStepsStatus('running', 'Steering...');
-    } else {
-        addStepItem('error', '❌', 'Steer failed',
-            'WebSocket disconnected — reconnect before steering this running task.');
-        showNotification('Reconnect before steering this task', 'error');
-    }
+    state.ws.send(JSON.stringify({
+        type: 'steer',
+        message: content,
+        session_id: state.sessionId
+    }));
+    updateStepsStatus('running', 'Steering...');
 }
 
 // Send message via HTTP (fallback)
 async function sendMessageHTTP(content) {
-    updateConversationStatus('Processing...');
+    updateConversationStatus('Working without live updates…');
     updateStepsStatus('running', 'Processing...');
-    addStepItem('status', '🚀', 'Starting', 'Sending request via HTTP...');
     
     try {
         const response = await fetch('/run', {
@@ -4365,7 +5249,7 @@ async function sendMessageHTTP(content) {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ task: content })
+            body: JSON.stringify({ task: content, ...modelSelection() })
         });
         
         const data = await response.json();
@@ -4373,32 +5257,25 @@ async function sendMessageHTTP(content) {
         if (data.success) {
             finishAssistantMessage(data.result, 0, 0);
             updateStepsStatus('idle', 'Completed');
-            addStepItem('complete', '✅', 'Completed', 'Task completed successfully');
         } else {
             showError(data.error || 'Task failed');
             updateStepsStatus('idle', 'Error');
-            addStepItem('error', '❌', 'Error', data.error || 'Task failed');
         }
     } catch (error) {
         showError(error.message);
         updateStepsStatus('idle', 'Error');
-        addStepItem('error', '❌', 'Error', error.message);
     }
 }
 
-// Clear steps panel
+// Reset the per-task indicators before a new task starts.
 function clearStepsPanel() {
-    state.currentStepId = 0;
-    state.lastThinkingStepId = null;
-    state.lastThinkingContent = null;
     state.subagentProgress.clear();
-    state.subagentProgressTruncated = false;
-    stepsContainer.innerHTML = '';
     updateStepsStatus('idle', 'Ready');
 }
 
 // Clear conversation
-function clearConversation({clearContext = true} = {}) {
+function clearConversation() {
+    if (!leaveConversationFiles()) return;
     // Save current conversation to history before clearing (if it has messages)
     if (state.messages.length > 0) {
         saveCurrentConversation();
@@ -4410,12 +5287,17 @@ function clearConversation({clearContext = true} = {}) {
     state.currentConversationId = null;
     state.viewingHistory = false;
     state.waitingForHumanInput = false;
-    messageInput.placeholder = 'Type your message... (Enter to send; Shift/Option+Enter for newline)';
+    state.turnStartedAt = null;
+    state.lastStatus = '';
+    state.resumeLiveTurn = false;
+    state.carriedCalls = null;
+    messageInput.placeholder = PLACEHOLDER.idle;
     
     // A fresh conversation must not re-attach to the previous task.
     state.sessionId = generateSessionId();
     rememberSessionId(state.sessionId);
     console.log('New conversation session ID:', state.sessionId);
+    window.ContextMeter?.show(null);
     // Detach from any previous session subscription on the server so its
     // in-flight events stop streaming into this fresh conversation.
     sendSubscribe();
@@ -4424,137 +5306,116 @@ function clearConversation({clearContext = true} = {}) {
     state.uploadedFiles = [];
     renderUploadedFiles();
 
-    // Reset the canvas Files tab so the new chat doesn't show the
-    // previous conversation's workspace tree. closeCanvas() clears
-    // state.canvasWorkspacePath, hides the refresh button, resets
-    // the panel title back to "Garage", and switches the canvas to
-    // the Steps tab. Without this, a user clicking "New Chat" sees
-    // a fresh chat + cleared steps + stale file tree from the
-    // previous task — confusing.
+    // Close the previous conversation's files: a new one has none yet.
     closeCanvas();
+    setRightPanelVisible(false);
 
     messagesContainer.innerHTML = `
         <div class="welcome-message">
             <div class="welcome-icon" aria-hidden="true">
                 ${COPANION_LOGO_PAIR}
             </div>
-            <p id="welcomeGreeting" class="welcome-greeting">${state.displayName ? `Hi, ${state.displayName}!` : ''}</p>
-            <h2 id="welcomeTitle">Welcome to Copanion</h2>
-            <p class="welcome-subtitle">Your intelligent assistant for complex tasks</p>
-            <div class="capabilities-grid">
-                <div class="capability-card" onclick="fillPrompt('general-chat')">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-                    <span>General Chat</span>
-                </div>
-                <div class="capability-card" onclick="fillPrompt('web-search')">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                    <span>Web Search</span>
-                </div>
-                <div class="capability-card" onclick="fillPrompt('schedule-task')">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-                    <span>Schedule Task</span>
-                </div>
-                <div class="capability-card" onclick="fillPrompt('auto-research')">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
-                    <span>Auto Research</span>
-                </div>
-                <div class="capability-card" onclick="fillPrompt('image-generation')">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
-                    <span>Image Generation</span>
-                </div>
-            </div>
-            <p class="welcome-hint">Type a message below to get started</p>
+            <p id="welcomeGreeting" class="welcome-greeting">${state.displayName ? `Hi, ${escapeHtml(state.displayName)}` : ''}</p>
+            <h2 id="welcomeTitle">What are we working on?</h2>
         </div>
     `;
-    
-    // Clear steps panel
-    stepsContainer.innerHTML = `
-        <div class="steps-empty">
-            <div class="steps-empty-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-            </div>
-            <p>Garage steps will appear here when processing a task.</p>
-            <p class="steps-empty-hint">Tool calls, reasoning, and execution details.</p>
-        </div>
-    `;
+    // A new conversation is followed from its first item, wherever the
+    // previous one was being read.
+    state.stickToBottom = true;
+    _threadTop = 0;
     updateStepsStatus('idle', 'Idle');
     
     // Update history list to show no active conversation
     renderHistoryList();
     
-    // Clear context on server
-    if (clearContext) fetch('/context/clear', { method: 'POST' }).catch(() => {});
+    // Nothing is cleared on the server. The next message goes out under a new
+    // session id and the server keeps one context per session, so a new chat
+    // starts empty by itself. Posting to /context/clear here emptied the
+    // context of the conversation being left: coming back to it, the agent had
+    // forgotten it, and a task still running in it lost what it had done.
 }
 
-// Scroll to bottom of messages
-function isNearChatBottom(threshold = 140) {
+// ==================== Thread following ====================
+//
+// One rule for everything that can change the thread under the reader. A
+// reader who is at the bottom stays at the bottom: when a message, a work-log
+// row or a late picture adds height, and when the thread's own box changes
+// size (the panel opens or closes, the window is resized, the composer
+// grows). A reader who has moved up, by any amount, is left where they are
+// until they come back to the bottom or send a message.
+//
+// state.stickToBottom holds which of the two the reader is. It changes in
+// three places only: a scroll event (below), a click inside the thread that
+// changed its height (the reader opened something to read it), and a forced
+// scrollToBottom (the reader sent a message or opened a conversation).
+const THREAD_BOTTOM_SLACK = 2;   // px; scroll positions are fractional when zoomed
+let _threadTop = 0;              // scrollTop when the thread was last pinned or looked at
+let _threadFollowReady = false;
+
+function threadGap() {
     const el = messagesContainer;
-    if (!el) return true;
-    return (el.scrollHeight - el.scrollTop - el.clientHeight) <= threshold;
+    return el.scrollHeight - el.scrollTop - el.clientHeight;
 }
 
-let _chatScrollListenerAttached = false;
-function ensureChatScrollListener() {
-    if (_chatScrollListenerAttached || !messagesContainer) return;
-    _chatScrollListenerAttached = true;
-    // Remember whether the user is parked at the bottom. While they have
-    // scrolled up to read history we must NOT yank them back down every time
-    // the in-progress "progress turn" bubble updates.
-    messagesContainer.addEventListener('scroll', () => {
-        state.stickToBottom = isNearChatBottom();
-    }, { passive: true });
-}
-
-// Auto-scroll the chat to the bottom — but only when the user is already at
-// the bottom (so reading history isn't interrupted). Pass force=true for
-// explicit user actions (sending/steering, opening a conversation) where
-// jumping to the latest message is expected.
-function scrollToBottom(force = false) {
-    ensureChatScrollListener();
-    if (force || state.stickToBottom !== false) {
-        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+function noteThreadScroll() {
+    const top = messagesContainer.scrollTop;
+    if (threadGap() <= THREAD_BOTTOM_SLACK) {
+        state.stickToBottom = true;
+    } else if (top < _threadTop) {
+        // Only a move upwards means the reader left the bottom. A gap that
+        // opens while the position stands still, or grows, is new content
+        // that has not been followed yet.
+        state.stickToBottom = false;
     }
+    _threadTop = top;
 }
 
-// Scroll steps panel to bottom
-function scrollStepsToBottom() {
-    stepsContainer.scrollTop = stepsContainer.scrollHeight;
+function ensureThreadFollowing() {
+    if (_threadFollowReady || !messagesContainer) return;
+    _threadFollowReady = true;
+    messagesContainer.addEventListener('scroll', noteThreadScroll, {passive: true});
+
+    // Opening a work-log part, or anything else in the thread that takes
+    // room, is the reader choosing what to look at: the thing they clicked
+    // must not move, so from then on they count as being where they are.
+    // Registered on window so that it runs after the handler that did the
+    // opening.
+    window.addEventListener('click', event => {
+        if (!(event.target instanceof Node) || !messagesContainer.contains(event.target)) return;
+        state.stickToBottom = threadGap() <= THREAD_BOTTOM_SLACK;
+        _threadTop = messagesContainer.scrollTop;
+    });
+
+    if (!window.ResizeObserver) return;
+    // The thread's box (panel, window, composer) and each item in it (text
+    // that streams in, pictures that load late, rows that are folded away).
+    // The callback runs after layout and before the frame is painted, so a
+    // reader at the bottom never sees the thread away from it.
+    const sizes = new ResizeObserver(() => scrollToBottom());
+    sizes.observe(messagesContainer);
+    for (const item of messagesContainer.children) sizes.observe(item);
+    new MutationObserver(records => {
+        for (const record of records) {
+            for (const node of record.removedNodes) if (node.nodeType === 1) sizes.unobserve(node);
+            for (const node of record.addedNodes) if (node.nodeType === 1) sizes.observe(node);
+        }
+    }).observe(messagesContainer, {childList: true});
+}
+
+// Bring the thread to its end, if the reader is following it. Pass force=true
+// for the reader's own actions (sending, steering, opening a conversation),
+// where jumping to the latest message is expected; they follow from then on.
+function scrollToBottom(force = false) {
+    ensureThreadFollowing();
+    if (force) state.stickToBottom = true;
+    if (state.stickToBottom === false) return;
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    _threadTop = messagesContainer.scrollTop;
 }
 
 // ==================== File Upload Functions ====================
 
-// Get file icon based on file type
-function getFileIcon(filename) {
-    const ext = filename.split('.').pop().toLowerCase();
-    const icons = {
-        // Documents
-        'pdf': '📄',
-        'doc': '📝',
-        'docx': '📝',
-        // Spreadsheets
-        'xls': '📊',
-        'xlsx': '📊',
-        'csv': '📊',
-        // Images
-        'png': '🖼️',
-        'jpg': '🖼️',
-        'jpeg': '🖼️',
-        'gif': '🖼️',
-        'bmp': '🖼️',
-        'webp': '🖼️',
-        // Code
-        'py': '🐍',
-        'js': '📜',
-        'ts': '📜',
-        'html': '🌐',
-        'css': '🎨',
-        'json': '📋',
-        // Text
-        'txt': '📄',
-        'md': '📝',
-    };
-    return icons[ext] || '📎';
-}
+// File icons are defined once, further down (getFileIcon).
 
 // Show upload progress
 function showUploadProgress(current, total, fileName) {
@@ -4664,7 +5525,7 @@ async function uploadFiles(files) {
     const successCount = ctrl.completed - ctrl.failed.length;
     if (ctrl.cancelled) {
         showNotification(
-            `Upload cancelled · ${successCount} uploaded, ${ctrl.total - ctrl.completed} skipped`,
+            `Upload cancelled: ${successCount} uploaded, ${ctrl.total - ctrl.completed} skipped`,
             'info'
         );
     } else if (ctrl.failed.length > 0) {
@@ -4735,13 +5596,13 @@ function updateAggregateProgress() {
     if (!bar || !text || !ctrl) return;
     const pct = ctrl.total > 0 ? Math.round((ctrl.completed / ctrl.total) * 100) : 0;
     bar.style.setProperty('--progress', `${pct}%`);
-    text.textContent = `Uploading ${ctrl.completed} / ${ctrl.total} · ${pct}%`;
+    text.textContent = `Uploading ${ctrl.completed} of ${ctrl.total} (${pct}%)`;
     // Mirror in the always-visible summary strip so the user sees activity
     // even when the drawer is collapsed.
     if (inline) {
         if (ctrl.active) {
             inline.hidden = false;
-            inline.textContent = `· uploading ${ctrl.completed}/${ctrl.total} (${pct}%)`;
+            inline.textContent = `uploading ${ctrl.completed}/${ctrl.total} (${pct}%)`;
         } else {
             inline.hidden = true;
         }
@@ -4779,7 +5640,7 @@ function dismissUploadErrors() {
 function showUploadErrorsDetail() {
     const failed = (state._uploadCtrl && state._uploadCtrl.failed) || [];
     if (failed.length === 0) return;
-    const lines = failed.slice(0, 25).map(f => `• ${f.file.name} — ${f.error}`);
+    const lines = failed.slice(0, 25).map(f => `${f.file.name}: ${f.error}`);
     if (failed.length > 25) lines.push(`… and ${failed.length - 25} more`);
     alert(`Failed uploads (${failed.length}):\n\n` + lines.join('\n'));
 }
@@ -4793,6 +5654,12 @@ function retryFailedUploads() {
     uploadFiles(files);
 }
 
+const NOTIFICATION_ICONS = {
+    success: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+    error: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7v6"/><path d="M12 17h.01"/><circle cx="12" cy="12" r="9"/></svg>',
+    info: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 11v6"/><path d="M12 7h.01"/><circle cx="12" cy="12" r="9"/></svg>',
+};
+
 // Show notification toast
 function showNotification(message, type = 'info') {
     // Remove existing notification
@@ -4801,10 +5668,12 @@ function showNotification(message, type = 'info') {
     
     const notification = document.createElement('div');
     notification.className = `upload-notification ${type}`;
+    notification.setAttribute('role', type === 'error' ? 'alert' : 'status');
     notification.innerHTML = `
-        <span class="notification-icon">${type === 'success' ? '✓' : type === 'error' ? '✕' : 'ℹ'}</span>
-        <span class="notification-text">${message}</span>
+        <span class="notification-icon" aria-hidden="true">${NOTIFICATION_ICONS[type] || NOTIFICATION_ICONS.info}</span>
+        <span class="notification-text"></span>
     `;
+    notification.querySelector('.notification-text').textContent = String(message == null ? '' : message);
     document.body.appendChild(notification);
     
     // Trigger animation
@@ -4877,8 +5746,8 @@ function renderUploadedFiles() {
     const sizeEl = document.getElementById('filesSummarySize');
     if (countEl) {
         countEl.textContent = count === 0
-            ? 'No files attached'
-            : `${count} file${count === 1 ? '' : 's'} attached`;
+            ? 'No files'
+            : `${count} file${count === 1 ? '' : 's'}`;
     }
     if (sepEl && sizeEl) {
         if (count > 0) {
@@ -4909,6 +5778,9 @@ function renderUploadedFiles() {
             badge.hidden = true;
         }
     }
+
+    // The attachments chip only shows when there is something to show.
+    area.classList.toggle('has-files', count > 0 || fc > 0);
 
     // Drawer visibility (auto-close if no files AND no failures)
     const wantOpen = state._filesUi.drawerOpen && (count > 0 || fc > 0);
@@ -4959,7 +5831,7 @@ function renderFilesDrawer() {
         list.innerHTML = files.map(({ f, i }) => {
             const selected = ui.selected.has(f.name);
             return `
-                <div class="file-chip-dense${selected ? ' selected' : ''}" title="${_escHtml(f.name)} · ${formatFileSize(f.size)}">
+                <div class="file-chip-dense${selected ? ' selected' : ''}" title="${_escHtml(f.name)} (${formatFileSize(f.size)})">
                     ${ui.selectMode
                         ? `<input type="checkbox" class="chip-check" ${selected ? 'checked' : ''} onclick="toggleFileSelected('${_escAttr(f.name)}')">`
                         : `<span class="chip-icon">${getFileIcon(f.name)}</span>`}
@@ -4984,6 +5856,61 @@ function renderFilesDrawer() {
     }
     const selBtn = document.getElementById('filesSelectModeBtn');
     if (selBtn) selBtn.classList.toggle('active', ui.selectMode);
+    placeFilesDrawer();
+}
+
+// Where the attached-files popover opens, and how tall it may be. Above the
+// composer when it fits there, as it does in a conversation. On the start
+// screen the composer sits mid-page with less room over it: the popover then
+// opens on the side with more room. Either way it is no taller than that
+// room, so its header and toolbar stay inside the window and the list of
+// files scrolls.
+const FILES_DRAWER_GAP = 8;        // between the composer and the popover
+const FILES_DRAWER_EDGE = 8;       // between the popover and the edge of the column
+const FILES_DRAWER_SHARE = 0.55;   // of the window's height: the 55vh cap in styles.css
+let _filesDrawerRoom = '';         // the room the popover was last placed for
+let _filesDrawerWatch = 0;
+
+// Free height over and under the composer, inside the chat column.
+function filesDrawerRoom() {
+    const area = document.getElementById('fileUploadArea');
+    const column = area.closest('.chat-main');
+    const bounds = column ? column.getBoundingClientRect() : {top: 0, bottom: window.innerHeight};
+    const box = area.getBoundingClientRect();
+    const spare = FILES_DRAWER_GAP + FILES_DRAWER_EDGE;
+    return [box.top - Math.max(0, bounds.top) - spare, Math.min(window.innerHeight, bounds.bottom) - box.bottom - spare]
+        .map(px => Math.max(0, Math.floor(px)));
+}
+
+function placeFilesDrawer() {
+    const drawer = document.getElementById('filesDrawer');
+    const list = document.getElementById('filesDrawerList');
+    if (!drawer || drawer.hidden || !list || !document.getElementById('fileUploadArea')) return;
+    const [above, below] = filesDrawerRoom();
+    // The height with every row showing, added up from the parts. Lifting the
+    // limit and reading the box back would not do: with reduced motion on,
+    // styles.css gives every style change a (very short) transition, so in the
+    // same task the box still has its old height.
+    const full = drawer.scrollHeight + (drawer.offsetHeight - drawer.clientHeight)
+        + list.scrollHeight - list.clientHeight;
+    const wanted = Math.min(full, window.innerHeight * FILES_DRAWER_SHARE);
+    const side = wanted <= above || above >= below ? 'above' : 'below';
+    const room = `${side === 'below' ? below : above}px`;
+    if (drawer.dataset.side !== side) drawer.dataset.side = side;
+    if (drawer.style.getPropertyValue('--drawer-room') !== room) drawer.style.setProperty('--drawer-room', room);
+    _filesDrawerRoom = `${above},${below}`;
+    if (!_filesDrawerWatch) _filesDrawerWatch = requestAnimationFrame(watchFilesDrawer);
+}
+
+// While the popover is open it follows the composer, which moves when the
+// window is resized, when the text box grows, when the start screen gives way
+// to a conversation, and (with reduced motion on) a frame after any of these.
+function watchFilesDrawer() {
+    const drawer = document.getElementById('filesDrawer');
+    _filesDrawerWatch = 0;
+    if (!drawer || drawer.hidden) return;
+    if (filesDrawerRoom().join() !== _filesDrawerRoom) placeFilesDrawer();
+    if (!_filesDrawerWatch) _filesDrawerWatch = requestAnimationFrame(watchFilesDrawer);
 }
 
 function _escAttr(s) {
@@ -5116,21 +6043,26 @@ function formatFileSize(bytes) {
     return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
 }
 
-// Get file icon based on extension
+// One quiet line icon per broad kind of file.
+const FILE_ICON_PATHS = {
+    image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.6"/><path d="M4 17l5-4.5 3.5 3 3-2.5 4.5 4"/>',
+    code: '<path d="M9 8l-4 4 4 4"/><path d="M15 8l4 4-4 4"/>',
+    data: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M3.5 10h17"/><path d="M3.5 14.5h17"/><path d="M10 4.5v15"/>',
+    archive: '<path d="M4 8.5h16v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M3.5 4.5h17v4h-17z"/><path d="M10 12.5h4"/>',
+    file: '<path d="M13.5 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8.5z"/><path d="M13.5 3.5v5h5"/>',
+};
+const FILE_ICON_KINDS = {
+    jpg: 'image', jpeg: 'image', png: 'image', gif: 'image', svg: 'image', webp: 'image', bmp: 'image',
+    py: 'code', js: 'code', ts: 'code', tsx: 'code', jsx: 'code', html: 'code', css: 'code', sh: 'code',
+    json: 'code', xml: 'code', yaml: 'code', yml: 'code', toml: 'code', ipynb: 'code',
+    xls: 'data', xlsx: 'data', csv: 'data', tsv: 'data', parquet: 'data',
+    zip: 'archive', tar: 'archive', gz: 'archive', rar: 'archive', '7z': 'archive',
+};
+
 function getFileIcon(filename) {
-    const ext = filename.split('.').pop().toLowerCase();
-    const icons = {
-        'pdf': '📄',
-        'doc': '📝', 'docx': '📝',
-        'xls': '📊', 'xlsx': '📊', 'csv': '📊',
-        'ppt': '📽️', 'pptx': '📽️',
-        'txt': '📃', 'md': '📃',
-        'json': '📋', 'xml': '📋',
-        'py': '🐍', 'js': '📜', 'ts': '📜', 'html': '🌐', 'css': '🎨',
-        'jpg': '🖼️', 'jpeg': '🖼️', 'png': '🖼️', 'gif': '🖼️', 'svg': '🖼️',
-        'zip': '📦', 'tar': '📦', 'gz': '📦', 'rar': '📦',
-    };
-    return icons[ext] || '📎';
+    const ext = String(filename || '').split('.').pop().toLowerCase();
+    const kind = FILE_ICON_KINDS[ext] || 'file';
+    return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${FILE_ICON_PATHS[kind]}</svg>`;
 }
 
 // Setup drag and drop for file upload
@@ -5257,37 +6189,40 @@ async function collectFilesFromEntries(entries) {
     }
 
     if (out.length >= MAX_DROP_FILES) {
-        showNotification(`Folder is very large — only the first ${MAX_DROP_FILES} files will be uploaded`, 'info');
+        showNotification(`That folder is very large. Only the first ${MAX_DROP_FILES} files will be uploaded.`, 'info');
     }
     return out;
 }
 
-// Close the floating files-drawer popover on outside-click or Escape.
+// Close the floating files-drawer popover on outside-click. (Escape closes
+// it too: setupPopupKeys.)
 function setupFilesDrawerDismiss() {
     document.addEventListener('mousedown', (e) => {
         if (!state._filesUi || !state._filesUi.drawerOpen) return;
-        const area = document.getElementById('fileUploadArea');
-        if (area && !area.contains(e.target)) {
-            closeFilesDrawer();
-        }
-    });
-    document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && state._filesUi && state._filesUi.drawerOpen) {
-            closeFilesDrawer();
-        }
+        // The whole composer is the upload area now, so "outside" means
+        // outside the popover and the chip that opens it.
+        const target = e.target instanceof Element ? e.target : null;
+        if (target && target.closest('#filesDrawer, #toggleFilesDrawerBtn')) return;
+        closeFilesDrawer();
     });
 }
 
 // ==================== Token Usage Panel ====================
 
 function openTokenUsage() {
-    document.getElementById('tokenModalOverlay').classList.add('active');
+    const overlay = document.getElementById('tokenModalOverlay');
+    if (!tokenUsageShown()) popupOpeners.set(overlay, document.activeElement);
+    overlay.classList.add('active');
+    const dialog = overlay.querySelector('.token-modal');
+    if (dialog && !dialog.contains(document.activeElement)) dialog.focus();
     loadTokenUsage();
 }
 
 function closeTokenUsage(event) {
-    if (event && event.target !== document.getElementById('tokenModalOverlay')) return;
-    document.getElementById('tokenModalOverlay').classList.remove('active');
+    const overlay = document.getElementById('tokenModalOverlay');
+    if (event && event.target !== overlay) return;
+    overlay.classList.remove('active');
+    returnPopupFocus(overlay);
 }
 
 async function loadTokenUsage() {

@@ -128,6 +128,22 @@ def test_fingerprint_stable_across_task_boundary_with_clean_system_prompt() -> N
     assert segs_a["tools"] == segs_b["tools"]
 
 
+def test_progress_notes_are_asked_for_only_where_they_are_shown() -> None:
+    from types import SimpleNamespace
+
+    from copanion.core.agent_prompt_mixin import PROGRESS_NOTES_GUIDANCE, PromptMixin
+
+    def guidance(channel_info=None, depth=0):
+        agent = PromptMixin()
+        agent._exec_ctx = SimpleNamespace(subagent_depth=depth)
+        agent.context = SimpleNamespace(channel_info=channel_info)
+        return agent._progress_notes_guidance()
+
+    assert guidance() == guidance({"channel": "cli"}) == PROGRESS_NOTES_GUIDANCE
+    assert guidance({"channel": "feishu"}) == guidance({"channel": "teams"}) == ""
+    assert guidance(depth=1) == ""
+
+
 def test_build_system_prompt_no_longer_accepts_memory_context() -> None:
     """The refactor removed the ``memory_context`` parameter from
     ``_build_system_prompt``. The block now travels in cached dynamic context

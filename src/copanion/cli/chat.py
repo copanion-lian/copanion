@@ -20,8 +20,10 @@ from loguru import logger
 from copanion.cli.commands import SlashCommandRegistry
 from copanion.cli.commands.base import SlashResult
 from copanion.cli.input_handler import InputHandler
+from copanion.cli.model_choice import ModelChoice
 from copanion.cli.rendering import RendererProtocol, auto_select_renderer
 from copanion.cli.turn_executor import execute_turn
+from copanion.tools.human_ai_coo.ask_human import ask_human_input_fn_var
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -90,9 +92,10 @@ def _build_command_registry() -> SlashCommandRegistry:
         ContextCommand, EnvCommand, VersionCommand,
     )
     from copanion.cli.commands.agent_cmds import (
-        ModelCommand, ToolsCommand, SkillsCommand, MemoryCommand, McpCommand,
+        ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
+        McpCommand,
     )
-    from copanion.cli.commands.edit_cmds import RetryCommand, CopyCommand
+    from copanion.cli.commands.edit_cmds import RetryCommand, RewindCommand, CopyCommand
     from copanion.cli.commands.file_cmds import OpenCommand, RevealCommand
 
     registry = SlashCommandRegistry()
@@ -101,8 +104,9 @@ def _build_command_registry() -> SlashCommandRegistry:
         HistoryCommand, SaveCommand,
         HelpCommand, VerboseCommand, DebugCommand, MultilineCommand,
         ContextCommand, EnvCommand, VersionCommand,
-        ModelCommand, ToolsCommand, SkillsCommand, MemoryCommand, McpCommand,
-        RetryCommand, CopyCommand,
+        ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
+        McpCommand,
+        RetryCommand, RewindCommand, CopyCommand,
         OpenCommand, RevealCommand,
     ]:
         registry.register(cmd_cls())
@@ -123,13 +127,20 @@ class ChatREPL:
         self.renderer: RendererProtocol = None  # type: ignore[assignment]
         self.command_registry: SlashCommandRegistry = None  # type: ignore[assignment]
         self.input_handler: InputHandler = None  # type: ignore[assignment]
+        self.model_choice: ModelChoice | None = None
         self.current_turn: int = 0
         self.total_tool_calls: int = 0
         self._cancel_event = asyncio.Event()
         self._last_user_input: str | None = None
         self._retry_input: str | None = None
+        # What was typed, by what was sent, where @path references differ.
+        self.typed_as: dict[str, str] = {}
         self._active_turn_task: asyncio.Task | None = None
         self._prompt_task: asyncio.Task | None = None
+        # The ask_human question the next line typed answers, and the lock
+        # that keeps a second one (from a subagent) waiting for its turn.
+        self._question: asyncio.Future[str] | None = None
+        self._question_lock = asyncio.Lock()
 
     def _supports_live_steer_prompt(self) -> bool:
         """Return whether this terminal can accept steering mid-turn."""
@@ -311,12 +322,14 @@ class ChatREPL:
             json_events=self.args.json_events,
         )
         self.command_registry = _build_command_registry()
+        self.model_choice = ModelChoice(self.agent.llm_client)
 
         from copanion.cli.completers import build_completer
         self.input_handler = InputHandler(
             history_file=os.environ.get("CLI_HISTORY_FILE", "~/.copanion/history"),
             multiline=self.args.multiline,
-            completer=build_completer(self.command_registry),
+            completer=build_completer(self.command_registry, self._slash_context),
+            completes_argument=self.command_registry.completes_argument,
         )
         if self._supports_live_steer_prompt() and hasattr(self.renderer, "enable_prompt_status"):
             self.renderer.enable_prompt_status()
@@ -491,6 +504,20 @@ class ChatREPL:
                 raise result
             return result
 
+    async def _ask_human(self, question: str) -> str:
+        """Show the agent's question and return the next line typed.
+
+        The prompt stays open while a turn runs, so a second reader on stdin
+        would lose the answer to it.
+        """
+        async with self._question_lock:
+            self._question = asyncio.get_running_loop().create_future()
+            try:
+                self.renderer.render_question(question)
+                return await self._question
+            finally:
+                self._question = None
+
     async def _live_steer_prompt_loop(self, done: asyncio.Event) -> None:
         """Accept live steering input while a turn is running.
 
@@ -506,7 +533,13 @@ class ChatREPL:
             except asyncio.CancelledError:
                 raise
             except EOFError:
-                return
+                # Ctrl-D: no answer to an open question. Go on reading, or a
+                # later question could not be answered. The pause is for a
+                # terminal that is gone and ends every read at once.
+                if self._question is not None and not self._question.done():
+                    self._question.set_exception(EOFError("no answer was given"))
+                await asyncio.sleep(0.1)
+                continue
             except KeyboardInterrupt:
                 self._cancel_event.set()
                 self.agent.abort()
@@ -527,6 +560,10 @@ class ChatREPL:
                     "  ⚠ Stop requested from live steer prompt."
                 )
                 continue
+            if self._question is not None and not self._question.done():
+                self._question.set_result(text)
+                self.renderer.render_slash_result("  ↪ Answer sent.")
+                continue
             try:
                 self.agent.steer(text, source="cli")
                 self.renderer.render_slash_result("  ↪ Steer queued.")
@@ -543,8 +580,10 @@ class ChatREPL:
         }
         # Expand @path references before sending to the agent
         from copanion.cli.at_path import expand_at_paths
+        typed = user_input
         user_input, path_count = expand_at_paths(user_input)
         if path_count:
+            self.typed_as[user_input] = typed
             self.renderer.render_slash_result(f"  📎 Expanded {path_count} file reference(s)")
 
         self.current_turn += 1
@@ -556,6 +595,7 @@ class ChatREPL:
         cancelled = False
         steer_done = asyncio.Event()
         steer_task: asyncio.Task | None = None
+        ask_token = None
         self._active_turn_task = asyncio.current_task()
 
         # Install Ctrl-C handler for this turn.
@@ -584,6 +624,7 @@ class ChatREPL:
         try:
             signal.signal(signal.SIGINT, _cancel_handler)
             if self._supports_live_steer_prompt():
+                ask_token = ask_human_input_fn_var.set(self._ask_human)
                 steer_task = asyncio.create_task(
                     self._live_steer_prompt_loop(steer_done)
                 )
@@ -598,7 +639,13 @@ class ChatREPL:
                 except Exception:
                     pass
 
-            async for event in execute_turn(self.agent, user_input, self._cancel_event):
+            async for event in execute_turn(
+                self.agent,
+                user_input,
+                self._cancel_event,
+                reasoning_effort=self.model_choice.run_effort() if self.model_choice else None,
+                context_settings=self.model_choice.run_context() if self.model_choice else None,
+            ):
                 etype = event.get("type", "")
 
                 # Enrich plan_task results with the agent's live plan data
@@ -658,6 +705,8 @@ class ChatREPL:
                 self.renderer.render_error(e)
                 logger.error(f"Turn error: {e}", exc_info=True)
         finally:
+            if ask_token is not None:
+                ask_human_input_fn_var.reset(ask_token)
             steer_done.set()
             if steer_task is not None:
                 steer_task.cancel()
@@ -698,10 +747,11 @@ class ChatREPL:
         sys.stdout.write("\n")
         sys.stdout.flush()
 
-    async def _dispatch_slash(self, raw: str) -> SlashResult:
-        """Run a slash command and render the result."""
-        ctx = {
+    def _slash_context(self) -> dict[str, Any]:
+        """What slash commands and their completions can reach."""
+        return {
             "agent": self.agent,
+            "model_choice": self.model_choice,
             "components": self.components,
             "renderer": self.renderer,
             "command_registry": self.command_registry,
@@ -712,7 +762,10 @@ class ChatREPL:
             "skill_executor": getattr(self.components, "skill_executor", None) if self.components else None,
             "mcp_manager": getattr(self.components, "mcp_manager", None) if self.components else None,
         }
-        result = await self.command_registry.dispatch(raw, ctx)
+
+    async def _dispatch_slash(self, raw: str) -> SlashResult:
+        """Run a slash command and render the result."""
+        result = await self.command_registry.dispatch(raw, self._slash_context())
         if result.text:
             self.renderer.render_slash_result(result.text, result.is_error)
         return result

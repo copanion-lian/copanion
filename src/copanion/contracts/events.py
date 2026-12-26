@@ -23,10 +23,11 @@ There are two agent-produced event channels; this module names both:
 
 Out of scope here: **transport / control-plane** events emitted by the API
 server or gateway themselves (``steer_received``, ``info``, ``pong``,
-``status``, ``task_started``, ``subscribed``, ``file_changed``, ``dir``,
-``ask_human``, ``abort_received``, ``text``). Those are WebSocket protocol
-messages, not agent-loop output, and a ``run_events()`` consumer never sees
-them.
+``status``, ``task_started``, ``subscribed``, ``file_changed``,
+``workspace``, ``dir``, ``ask_human``, ``ask_human_answered``,
+``abort_received``, ``text``). Those
+are WebSocket protocol messages, not agent-loop output, and a
+``run_events()`` consumer never sees them.
 
 Keeping these lists in one place lets consumers validate/dispatch without
 hard-coding string literals, and lets us evolve the loop strategy

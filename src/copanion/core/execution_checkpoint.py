@@ -207,6 +207,7 @@ def prepare_execution_resume(agent, source_session_id):
         agent._bind_active_workspace(str(workspace), source="execution_checkpoint")
         # Do not project an older plan back onto newer workspace artifacts.
         agent._current_plan = plan
+        agent._plan_before_run = None  # the same run goes on: all of it is its own
         if workflow:
             agent.skill_executor.restore_execution_state(workflow)
         execution.budget = budget
@@ -309,7 +310,8 @@ async def setup_execution_resume(agent, payload):
     agent._active_system_prompt = payload["system_prompt"]
     agent._completion_reflection_agent.reset_task_state()
     agent._schedule_created_this_run = False
-    agent.reset_abort()
+    # The abort flag is reset when the run starts (``Agent._run_scope``), not
+    # here: a Stop pressed during the awaits above must stay pending for the loop.
     agent._budget_breach_announced = False
     agent._sync_budget_policy_limits()
     return SetupResult(metadata={
