@@ -2206,6 +2206,10 @@ Set scope:
         except Exception: # defensive  - never let abort() raise
             logger.exception("abort(): failed to set exec_ctx.abort_event")
 
+    def is_running(self, run_task: asyncio.Task) -> bool:
+        """Whether ``run_task``'s run has its turn, and is not queued behind another."""
+        return self._run_lock_owner is run_task
+
     def _keep_stop_for(self, run_task: asyncio.Task) -> None:
         """Keep a Stop for ``run_task``'s run and end its wait for the run lock."""
         if run_task.done():

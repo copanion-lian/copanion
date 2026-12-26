@@ -1362,6 +1362,7 @@ async def test_a_run_kept_waiting_by_another_one_says_so(tmp_path: Path):
     second = asyncio.create_task(run("second"))
     await asyncio.sleep(0.01)
     assert seen["second"] == ["Waiting for another conversation to finish…"]
+    assert agent.is_running(first) and not agent.is_running(second)
     release_first.set()
     await asyncio.gather(first, second)
     assert seen["second"][1:] == ["Starting task execution", "final_result"]

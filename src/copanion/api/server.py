@@ -1791,6 +1791,21 @@ def create_app(
         shared_state["task_sessions"].pop(session_id, None)
         return {"session_id": session_id, "deleted": True}
 
+    @app.get("/sessions/running")
+    async def running_sessions():
+        """The conversations with a task under way: running, queued or asking."""
+        agent = getattr(shared_state.get("components"), "agent", None)
+        is_running = getattr(agent, "is_running", lambda run_task: True)
+        running = {}
+        for session_id, session in shared_state["task_sessions"].items():
+            if not session.is_active() or session.terminal_event_delivered():
+                continue
+            if session.pending_question() is not None:
+                running[session_id] = "question"
+            else:
+                running[session_id] = "running" if is_running(session.task) else "queued"
+        return {"running": running}
+
     @app.get("/sessions/{session_id}/turns")
     async def session_turns(session_id: str):
         """The messages this conversation can go back to, oldest first."""

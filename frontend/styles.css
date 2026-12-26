@@ -207,6 +207,11 @@ a { color: inherit; }
 .history-item.active { background: var(--bg-3); color: var(--text-0); }
 .history-item-icon { display: none; }
 .history-item-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A task under way: green while it runs, a ring while it is queued, amber
+   while it waits for the user. */
+.history-item-run { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); animation: pulse 1.6s ease-in-out infinite; }
+.history-item-run[data-run="queued"] { background: none; border: 1.5px solid var(--text-2); animation: none; }
+.history-item-run[data-run="question"] { background: var(--warning); animation: none; }
 .history-item-more {
     flex: none; width: 24px; height: 24px; border-radius: 6px;
     display: flex; align-items: center; justify-content: center;

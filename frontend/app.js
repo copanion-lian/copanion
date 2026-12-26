@@ -507,6 +507,7 @@ window.addEventListener('storage', event => {
     if (event.storageArea !== localStorage || (event.key !== 'conversationHistory'
             && !event.key?.startsWith(DELETED_SESSION_PREFIX))) return;
     loadConversationHistory();
+    if (!Object.keys(_runs).length) refreshRunsSoon(500);   // that tab may have started a task
     if (isSessionDeleted(state.sessionId)) leaveDeletedConversation();
     else if (event.key === 'conversationHistory') considerSavedCopy();
 });
@@ -950,6 +951,42 @@ function restoreLiveTurn(snapshot) {
 
 const HISTORY_MORE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></svg>';
 
+// ---- Which conversations have a task under way ----
+//
+// This page only gets the events of the conversation on screen, so the server
+// is asked about the others: when something here or in another tab may have
+// changed the answer, and every few seconds while a task runs anywhere.
+
+const RUN_LABEL = {running: 'Running', queued: 'Waiting for another conversation', question: 'Waiting for your answer'};
+const RUN_EVENTS = new Set(['subscribed', 'status', 'task_started', 'ask_human', 'ask_human_answered', 'final_result', 'aborted', 'error']);
+let _runs = {};          // session id -> a key of RUN_LABEL
+let _runsTimer = null;
+let _runsAsked = 0;
+
+function refreshRunsSoon(delay = 100) {
+    clearTimeout(_runsTimer);
+    _runsTimer = setTimeout(refreshRuns, delay);
+}
+
+async function refreshRuns() {
+    const asked = ++_runsAsked;
+    try {
+        const response = await fetch('/sessions/running');
+        const runs = response.ok ? (await response.json()).running || {} : {};
+        if (asked !== _runsAsked) return;
+        _runs = runs;
+        renderHistoryList();
+    } catch (_) { /* The server is away: keep what was known and ask again. */ }
+    if (asked === _runsAsked && !document.hidden && Object.keys(_runs).length) refreshRunsSoon(4000);
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRunsSoon(); });
+
+function runMark(conv) {
+    const label = RUN_LABEL[_runs[conv.sessionId || conv.id]];
+    return label ? `<span class="history-item-run" data-run="${_runs[conv.sessionId || conv.id]}" role="img" aria-label="${label}" title="${label}"></span>` : '';
+}
+
 // Render the history list in the sidebar
 function renderHistoryList() {
     if (!historyList || _renamingConversation) return;
@@ -962,6 +999,7 @@ function renderHistoryList() {
             const title = escapeHtml(conv.title || 'Untitled conversation');
             return `<div class="history-item${isActive ? ' active' : ''}" data-id="${conv.id}" onclick="loadConversation('${conv.id}')">`
                 + `<span class="history-item-title" title="${title}">${title}</span>`
+                + runMark(conv)
                 + `<button class="history-item-more" type="button" onclick="openHistoryMenu('${conv.id}', event)" title="More" aria-label="More actions for ${title}">${HISTORY_MORE_ICON}</button>`
                 + `</div>`;
         }).join('');
@@ -2677,6 +2715,7 @@ function handleWebSocketMessage(data) {
         return;
     }
 
+    if (RUN_EVENTS.has(data.type)) refreshRunsSoon();
     window.Activity?.onEvent(data);
     window.ContextMeter?.onEvent(data);
 
