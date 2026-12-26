@@ -222,6 +222,8 @@ class AgentRunLifecycle:
             0,
         )
 
+        turn_id, self.agent._turn_id = getattr(self.agent, "_turn_id", None), None
+        named = {"turn_id": turn_id} if turn_id else {}
         if images:
             from copanion.core.multimodal import build_user_content
 
@@ -229,10 +231,10 @@ class AgentRunLifecycle:
             self.agent.context.add_message(
                 MessageRole.USER,
                 user_content,
-                metadata={"has_images": True, "image_count": len(images)},
+                metadata={"has_images": True, "image_count": len(images), **named},
             )
         else:
-            self.agent.context.add_message(MessageRole.USER, task)
+            self.agent.context.add_message(MessageRole.USER, task, metadata=named)
 
         self.agent._apply_gpu_policy_from_text(task, source="task")
         self.agent._pending_steers = []

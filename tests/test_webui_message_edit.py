@@ -89,6 +89,37 @@ def test_editing_a_message_goes_back_to_it():
         assert saved == ["First", "Answer to First", "Changed", "New answer"]
 
 
+def test_the_same_text_sent_twice_is_told_apart():
+    with _page() as page:
+        for i, text in enumerate(["continue", "Other", "continue"]):
+            page.locator("#messageInput").fill(text)
+            page.locator("#messageInput").press("Enter")
+            _event(page, type="task_started", task=text, seq=i * 2 + 1, turn_id=f"id-{i}")
+            _event(page, type="final_result", content=f"Answer {i}", success=True, seq=i * 2 + 2)
+        # The last one was stopped before it reached the context.
+        page.route("**/turns", lambda route: route.fulfill(json={"turns": [
+            {"id": f"id-{i}", "text": text, "sent_at": 1} for i, text in enumerate(["continue", "Other"])]}))
+        _edit(page, 2)
+        expect(page.get_by_text("no longer in Copanion")).to_be_visible()
+        expect(page.locator(".message-editor")).to_have_count(0)
+        _edit(page, 0).locator("textarea").press("Enter")
+        assert page.evaluate("window.__sent.at(-1).rewind_to") == "id-0"
+
+        # Saved before messages had names, and one of the two is gone.
+        page.evaluate("state.messages.forEach(message => delete message.turnId)")
+        page.evaluate("MessageEdit.release()")
+        page.locator(".message-editor [data-action=cancel]").click()
+        for index in (0, 2):
+            _edit(page, index)
+            expect(page.locator(".message-editor")).to_have_count(0)
+        # Another page is told by the message's own time.
+        at = page.evaluate("state.messages[4].timestamp")
+        _event(page, type="task_started", task="continue", seq=9, turn_id="id-9",
+               rewound={"id": "id-2", "text": "continue", "sent_at": 1, "message_at": at})
+        assert _bubbles(page) == ["continue", "Other", "continue"]
+        assert page.evaluate("state.messages.at(-1).turnId") == "id-9"
+
+
 def test_another_page_cuts_its_thread_at_the_same_message():
     with _page() as page:
         _exchange(page, "First", 1)
@@ -120,7 +151,7 @@ def test_edit_is_offered_only_where_it_can_work():
 
         _turns(page, (1, "Second"))
         _edit(page, 0)      # summarized since
-        expect(page.get_by_text("already summarized")).to_be_visible()
+        expect(page.get_by_text("no longer in Copanion")).to_be_visible()
         expect(page.locator(".message-editor")).to_have_count(0)
 
 
@@ -150,3 +181,14 @@ def test_a_conversation_keeps_the_name_it_was_given():
 
         rename("")
         expect(title).to_have_text("First question")
+
+        # A click elsewhere in the list ends the edit and still counts.
+        page.evaluate("clearConversation()")
+        _exchange(page, "Another", 1)
+        page.locator(".history-item", has_text="Another").hover()
+        page.locator(".history-item", has_text="Another").locator(".history-item-more").click()
+        page.locator("#historyMenu [data-action=rename]").click()
+        page.locator(".history-item-input").fill("Renamed")
+        page.locator(".history-item", has_text="First question").click()
+        expect(page.locator("#chatTitle")).to_have_text("First question")
+        expect(page.locator(".history-item", has_text="Renamed")).to_have_count(1)

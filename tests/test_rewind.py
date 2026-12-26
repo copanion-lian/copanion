@@ -9,9 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from copanion.api import server
 from copanion.cli.commands.edit_cmds import RewindCommand
 from copanion.core.agent import Agent
-from copanion.core.context import Context, MessageRole
+from copanion.core.context import Context, Message, MessageRole
 from copanion.core.session_runtime import (
     get_active_task_workspace,
     list_recent_task_workspaces,
@@ -74,6 +75,17 @@ def test_a_message_can_be_picked_after_a_restart():
     assert _texts(restored)[-1] == "About one"
 
 
+def test_a_message_the_summary_was_written_from_cannot_be_picked():
+    context = Context()
+    _talk(context, "one")
+    # Compaction keeps the end of the conversation as it is.
+    context.conversation_history.insert(0, Message(
+        role=MessageRole.USER, content="[[AGENT_HINT: Compact Boundary]] about one [[/AGENT_HINT]]",
+        metadata={"compact_marker": "skill_transition"}))
+    _talk(context, "two")
+    assert [turn["text"] for turn in context.turns()] == ["two"]
+
+
 def _made_at(workspace, when):
     path = f"{workspace.workspace_root}/task.json"
     task = json.loads(open(path, encoding="utf-8").read())
@@ -95,7 +107,7 @@ def test_the_next_task_does_not_continue_the_dropped_work(isolated_settings, tmp
     agent.context.set_environment_state("active_workspace", dropped.workspace_root)
     agent._recent_tool_calls = ["something"]
 
-    assert agent.rewind(agent.context.turns()[1]["id"]) is True
+    assert agent.rewind(agent.context.turns()[1]["id"])["text"] == "second task"
 
     assert [w.workspace_root for w in list_recent_task_workspaces(base, "A")] == [kept.workspace_root]
     assert get_active_task_workspace(base, "A").workspace_root == kept.workspace_root
@@ -110,6 +122,35 @@ def test_the_next_task_does_not_continue_the_dropped_work(isolated_settings, tmp
     other = Agent(_Model(), session_id="B")
     assert [turn["text"] for turn in other.session_turns("A")] == ["first task"]
     assert other._session_id == "B" and "A" not in other._session_contexts
+
+
+@pytest.mark.asyncio
+async def test_another_session_goes_back_while_one_runs(isolated_settings):  # noqa: F811
+    agent = Agent(_Model(), session_id="B")
+    _talk(agent.context, "one", "two")
+    agent.set_session_id("A")
+    _talk(agent.context, "of A")
+    agent._recent_tool_calls = ["of A"]
+    async with agent._run_lock:
+        assert await agent.session_at_rest("B", timeout=0)
+        assert not await agent.session_at_rest("A", timeout=0)
+        assert agent.rewind(agent.session_turns("B")[1]["id"], "B")["text"] == "two"
+        assert agent.rewind("unknown", "B") is None
+        # A chat channel's run puts its own context in the agent.
+        own, agent.context = agent.context, Context()
+        assert [turn["text"] for turn in agent.session_turns("A")] == ["of A"]
+        agent.context = own
+    assert agent._recent_tool_calls == ["of A"] and _texts(agent.context)[0] == "of A"
+    restarted = Agent(_Model(), session_id="C")
+    assert [turn["text"] for turn in restarted.session_turns("B")] == ["one"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_names_its_message(isolated_settings):  # noqa: F811
+    agent = Agent(_Model(), session_id="A")
+    async for _ in agent.run_stream("hello", session_id="A", turn_id="named"):
+        pass
+    assert [(turn["id"], turn["text"]) for turn in agent.session_turns("A")] == [("named", "hello")]
 
 
 @pytest.mark.asyncio
@@ -134,21 +175,36 @@ async def test_command_puts_the_message_back_in_the_prompt():
     assert _texts(context)[-1] == "About one"
 
 
-def test_server_refuses_a_message_it_cannot_go_back_to(ask_app, monkeypatch):  # noqa: F811
+def test_server_goes_back_before_it_says_so(ask_app, monkeypatch, tmp_path):  # noqa: F811
     turn = {"id": "2026-01-01T00:00:00", "text": "old", "sent_at": 5.0}
     runs = []
 
     async def run_stream(task, **kwargs):
-        runs.append((task, kwargs.get("rewind_to")))
+        runs.append((task, kwargs.get("turn_id")))
         yield {"type": "final_result", "content": "Done.", "steps": 1, "tool_calls": 0}
 
     monkeypatch.setattr(ask_app.agent, "run_stream", run_stream)
-    monkeypatch.setattr(ask_app.agent, "session_turns", lambda session: [turn], raising=False)
+    async def session_at_rest(session):
+        return True
+
+    def rewind(turn_id, session):
+        assert runs == []
+        return turn if turn_id == turn["id"] else None
+
+    for name, value in (("session_turns", lambda session: [turn]), ("rewind", rewind),
+                        ("session_at_rest", session_at_rest)):
+        monkeypatch.setattr(ask_app.agent, name, value, raising=False)
+    saved = server._TaskSession("one")
+    for card in ("before", "after"):
+        saved.append_event({"type": "human_response", "progress_card": {"id": card}})
+        saved._progress_card_history[card]["shown_at"] = 4.0 if card == "before" else 6.0
+    server._persist_progress_card_state_sync(saved, tmp_path)
     assert ask_app.client.get("/sessions/one/turns").json() == {"turns": [turn]}
 
     with ask_app.client.websocket_connect("/ws") as websocket:
         def send(rewind_to):
-            websocket.send_json({"task": "new", "session_id": "one", "rewind_to": rewind_to})
+            websocket.send_json({
+                "task": "new", "session_id": "one", "rewind_to": rewind_to, "message_at": "then"})
             events = []
             while not events or events[-1]["type"] not in ("final_result", "error", "rewind_refused"):
                 events.append(receive_json(websocket))
@@ -158,5 +214,9 @@ def test_server_refuses_a_message_it_cannot_go_back_to(ask_app, monkeypatch):  #
         assert [event["type"] for event in refused] == ["rewind_refused"] and runs == []
         events = send(turn["id"])
     started = next(event for event in events if event["type"] == "task_started")
-    assert started["rewound"] == {"text": "old", "sent_at": 5.0}
-    assert runs == [("new", turn["id"])]
+    assert started["rewound"] == {**turn, "message_at": "then"}
+    assert runs == [("new", started["turn_id"])]
+    # The reports of the turns it went back over do not come back.
+    left = server._TaskSession("one")
+    server._load_progress_card_state_sync(left, tmp_path)
+    assert list(left._progress_card_history) == ["before"]

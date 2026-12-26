@@ -533,7 +533,13 @@ class ChatREPL:
             except asyncio.CancelledError:
                 raise
             except EOFError:
-                return
+                # Ctrl-D: no answer to an open question. Go on reading, or a
+                # later question could not be answered. The pause is for a
+                # terminal that is gone and ends every read at once.
+                if self._question is not None and not self._question.done():
+                    self._question.set_exception(EOFError("no answer was given"))
+                await asyncio.sleep(0.1)
+                continue
             except KeyboardInterrupt:
                 self._cancel_event.set()
                 self.agent.abort()

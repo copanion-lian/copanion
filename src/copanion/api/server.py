@@ -509,7 +509,9 @@ class _TaskSession:
                     oldest = next(iter(self._progress_card_history))
                     self._progress_card_history.pop(oldest, None)
                     self._resolved_progress_cards.discard(oldest)
-                self._progress_card_history[card_id] = copy.deepcopy(event)
+                self._progress_card_history[card_id] = {
+                    **copy.deepcopy(event), "shown_at": time.time(),
+                }
         if event_type == "plan_update" and isinstance(event.get("plan"), dict):
             self._latest_plan = dict(event["plan"])
         elif event_type == "workflow_status":
@@ -1111,6 +1113,18 @@ def _load_progress_card_state_sync(
         str(progress_id) for progress_id in resolved if progress_id
     )
     return loaded
+
+
+def _drop_progress_cards_since_sync(session_id: str, since: float) -> None:
+    """Forget the saved cards of turns that a conversation went back over."""
+    saved = _TaskSession(session_id)
+    if not _load_progress_card_state_sync(saved):
+        return
+    saved._progress_card_history = {
+        card_id: event for card_id, event in saved._progress_card_history.items()
+        if (event.get("shown_at") or since) < since
+    }
+    _persist_progress_card_state_sync(saved)
 
 
 def _prune_terminal_sessions_sync(
@@ -2649,7 +2663,7 @@ def create_app(
             images=None,
             run_choice=None,
             context_choice=None,
-            rewind_to=None,
+            turn_id=None,
         ):
             """Run the agent task and broadcast each event through the session.
 
@@ -2662,7 +2676,7 @@ def create_app(
             turn (paths / URLs / objects), forwarded to the model backbone.
             ``run_choice`` carries the model / reasoning effort selected for
             this run only, ``context_choice`` its context settings.
-            ``rewind_to`` names the message the conversation goes back to.
+            ``turn_id`` names the message, so that it can be gone back to.
             """
             side_channel = None
             terminal_cleanup = None
@@ -2735,8 +2749,8 @@ def create_app(
                 selection_kwargs.update(
                     {name: value for name, value in (context_choice or {}).items() if value}
                 )
-                if rewind_to:
-                    selection_kwargs["rewind_to"] = rewind_to
+                if turn_id:
+                    selection_kwargs["turn_id"] = turn_id
 
                 async for event in agent.run_stream(
                     task_content,
@@ -3419,18 +3433,22 @@ def create_app(
                     rewind_turn = None
                     if data.get("rewind_to"):
                         refused = None
-                        if existing and existing.is_active():
+                        if (existing and existing.is_active()
+                                or not await agent.session_at_rest(session_id)):
                             refused = "Stop the running task before editing a message."
                         else:
-                            rewind_turn = next((
-                                turn for turn in agent.session_turns(session_id)
-                                if turn["id"] == data["rewind_to"]
-                            ), None)
+                            # Done here and not in the run, which may wait for
+                            # another conversation's and be stopped before it
+                            # begins: the pages are about to cut their threads.
+                            rewind_turn = agent.rewind(data["rewind_to"], session_id)
                             if rewind_turn is None:
                                 refused = REWIND_UNAVAILABLE
                         if refused:
                             await sender.send_json({"type": "rewind_refused", "message": refused})
                             continue
+                        await asyncio.to_thread(
+                            _drop_progress_cards_since_sync, session_id, rewind_turn["sent_at"],
+                        )
                     if existing and existing.is_active():
                         # ``run_task``: only this session's own run is replaced.
                         # It may be queued behind another conversation's run, or
@@ -3477,15 +3495,17 @@ def create_app(
                     # server defaults).
                     sess.run_model = run_choice.effective_model
                     sess.run_reasoning_effort = run_choice.effective_reasoning_effort
+                    turn_id = uuid.uuid4().hex
                     await sess.broadcast({
                         "type": "task_started",
                         "task": task,
+                        "turn_id": turn_id,
                         "started_at": time.time(),
                         "model": sess.run_model,
                         "reasoning_effort": sess.run_reasoning_effort,
                         # Every page that shows the conversation cuts it there.
                         **({"rewound": {
-                            "text": rewind_turn["text"], "sent_at": rewind_turn["sent_at"],
+                            **rewind_turn, "message_at": data.get("message_at"),
                         }} if rewind_turn else {}),
                     })
 
@@ -3506,7 +3526,7 @@ def create_app(
                         sess.task = asyncio.create_task(
                             run_agent_task(
                                 sess, task, task_images, run_choice, context_choice,
-                                rewind_turn["id"] if rewind_turn else None,
+                                turn_id,
                             )
                         )
                     finally:

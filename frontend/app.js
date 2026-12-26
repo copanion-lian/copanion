@@ -840,8 +840,13 @@ function renameConversation(conversationId) {
         _renamingConversation = false;
         const name = input.value.trim();
         if (save && name !== conv.title) setConversationTitle(conversationId, name);
-        historyList._renderedHtml = null;   // the field goes, whatever changed
-        renderHistoryList();
+        // Only the field is replaced. The press that ended the edit may be on
+        // another conversation, whose click a new list would swallow.
+        const title = state.conversationHistory.find(c => c.id === conversationId)?.title || conv.title;
+        label.textContent = label.title = title;
+        input.replaceWith(label);
+        historyList._renderedHtml = null;
+        updateChatTitle();
     };
     input.addEventListener('keydown', event => {
         event.stopPropagation();
@@ -850,7 +855,8 @@ function renameConversation(conversationId) {
         else if (event.key === 'Escape') finish(false);
     });
     input.addEventListener('blur', () => finish(true));
-    item.querySelector('.history-item-title').replaceWith(input);
+    const label = item.querySelector('.history-item-title');
+    label.replaceWith(input);
     _renamingConversation = true;
     input.focus();
     input.select();
@@ -915,7 +921,7 @@ function renderStoredMessage(msg) {
             window.Transcript.renderStatic(messageEl, msg);
         }
     }
-    if (msg.role === 'user' && !msg.steer && !msg.answersQuestion) window.MessageEdit?.offer(messageEl);
+    if (msg.role === 'user' && !msg.steer && !msg.steeringId && !msg.answersQuestion) window.MessageEdit?.offer(messageEl);
     if (msg.reportReference) appendReportReference(messageEl, msg.reportReference);
     if (msg.role === 'assistant' && isGeneratedProgressCard(msg.progressCard)) {
         const progressId = String(msg.progressCard.id || '');
@@ -2778,7 +2784,7 @@ function handleWebSocketMessage(data) {
             if (!taskText) break;
             // An edited message replaces the one it was made from, and all
             // that followed. A replay may find that already done.
-            const known = !data.rewound ? claimOwnMessage(taskText, 'task', data.seq)
+            const known = !data.rewound ? claimOwnMessage(taskText, 'task', data.seq, data.turn_id)
                 : data.replayed && state.messages.some(m => m.echoed === data.seq && m.content === taskText);
             if (!known) {
                 if (data.rewound) window.MessageEdit?.cut(data.rewound);
@@ -2794,6 +2800,7 @@ function handleWebSocketMessage(data) {
                 state.messages.push({
                     role: 'user', content: taskText, timestamp: ts,
                     ...(typeof data.seq === 'number' ? {echoed: data.seq} : {}),
+                    ...(data.turn_id ? {turnId: data.turn_id} : {}),
                 });
                 // Persist the reconstructed conversation so it shows in the
                 // history list even if the user never receives final_result.
@@ -3878,10 +3885,11 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
 // it and report that nothing needs drawing. Anywhere else (another tab,
 // another device, this tab after it took over a copy without the message)
 // there is no such message and the caller draws it.
-function claimOwnMessage(text, kind, seq) {
+function claimOwnMessage(text, kind, seq, turnId) {
     const settle = message => {
         delete message.awaitingEcho;
         if (typeof seq === 'number') message.echoed = seq;
+        if (turnId) message.turnId = turnId;
         return true;
     };
     const users = state.messages.filter(m => m && m.role === 'user');

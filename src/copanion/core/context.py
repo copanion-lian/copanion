@@ -12,7 +12,7 @@ from loguru import logger
 
 # Why a conversation cannot go back to a message the user picked.
 REWIND_UNAVAILABLE = (
-    "Copanion has already summarized this message, so the conversation cannot go back to it."
+    "This message is no longer in Copanion's context, so the conversation cannot go back to it."
 )
 
 
@@ -455,15 +455,20 @@ class Context:
     def turns(self) -> List[Dict[str, Any]]:
         """The messages that each started a task, oldest first.
 
-        Those already folded into a compaction summary are not among them.
-        ``id`` names the message for :meth:`rewind`.
+        Those already folded into a compaction summary are not among them, nor
+        those older than one: it was written with them at hand and would still
+        tell of them. ``id`` names the message for :meth:`rewind`.
         """
         from copanion.core.fragments import is_framework_context
         from copanion.core.multimodal import content_text
 
+        compacted_at = max(
+            (m.timestamp for m in self.conversation_history if m.metadata.get("compact_marker")),
+            default=None,
+        )
         return [
             {
-                "id": message.timestamp.isoformat(),
+                "id": self._turn_id(message),
                 "text": content_text(message.content),
                 "sent_at": message.timestamp.timestamp(),
             }
@@ -472,14 +477,20 @@ class Context:
             # Guidance typed while a task ran belongs to that task.
             and message.metadata.get("source") != "live_steer"
             and not is_framework_context(message)
+            and (compacted_at is None or message.timestamp > compacted_at)
         ]
+
+    @staticmethod
+    def _turn_id(message: Message) -> str:
+        """The id its sender gave the message, else the time it was added."""
+        return message.metadata.get("turn_id") or message.timestamp.isoformat()
 
     def rewind(self, turn_id: str) -> bool:
         """Drop the message ``turn_id`` names and everything after it."""
         if turn_id not in {turn["id"] for turn in self.turns()}:
             return False
         history = self.conversation_history
-        start = next(i for i, m in enumerate(history) if m.timestamp.isoformat() == turn_id)
+        start = next(i for i, m in enumerate(history) if self._turn_id(m) == turn_id)
         since = history[start].timestamp
         self.conversation_history = history[:start]
         self.interaction_history = [m for m in self.interaction_history if m.timestamp < since]

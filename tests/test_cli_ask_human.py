@@ -61,6 +61,8 @@ def make_repl(monkeypatch, agent, lines):
         line = next(typed, None)
         if line is None:
             await asyncio.Event().wait()
+        if line is EOFError:
+            raise EOFError
         return line
 
     repl._next_prompt_input = next_input
@@ -111,3 +113,11 @@ async def test_typed_line_steers_when_no_question_is_open(monkeypatch):
     agent.run_stream = slow_run
     await asyncio.wait_for(repl._run_turn("weather"), 5)
     assert agent.steered == ["use metric units"]
+
+
+@pytest.mark.asyncio
+async def test_end_of_input_leaves_a_question_unanswered_and_later_ones_open(monkeypatch):
+    agent = AskingAgent(["First?", "Second?"])
+    repl = make_repl(monkeypatch, agent, [EOFError, "answer two"])
+    await asyncio.wait_for(repl._run_turn("go"), 5)
+    assert "no answer was given" in agent.answers[0] and agent.answers[1] == "answer two"

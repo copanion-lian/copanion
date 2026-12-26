@@ -17,7 +17,7 @@ from loguru import logger
 
 from pathlib import Path
 
-from copanion.core.context import REWIND_UNAVAILABLE, Context, MessageRole, ToolCall
+from copanion.core.context import Context, MessageRole, ToolCall
 from copanion.core.multimodal import (
     ImageInput,
     MultimodalInput,
@@ -1656,8 +1656,7 @@ Set scope:
     def session_turns(self, session_id: str) -> List[Dict[str, Any]]:
         """The messages :meth:`rewind` can go back to in a session."""
         session_id = sanitize_session_id(session_id)
-        if session_id == self._session_id:
-            return self.context.turns()
+        # Not ``self.context``: a chat channel's run puts its own there.
         context = self._session_contexts.get(session_id)
         if context is None and self._persist_context:
             from copanion.core.context_store import ContextSnapshotStore
@@ -1666,29 +1665,49 @@ Set scope:
             context = ContextSnapshotStore(self._context_file_base, session_id).load()
         return context.turns() if context is not None else []
 
-    def rewind(self, turn_id: str) -> bool:
-        """Take the current session back to before one of its messages.
+    def rewind(self, turn_id: str, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Take a session (the current one by default) back to before one of
+        its messages, and return that message as :meth:`session_turns` lists it.
 
         The message and what followed it leave the context. Files stay as they
         are, but the next task does not continue in a workspace of the dropped
-        turns. Returns ``False``, changing nothing, when the context no longer
-        holds the message.
+        turns. Returns ``None``, changing nothing, when the context no longer
+        holds the message. The session must not be running.
         """
-        turn = next((t for t in self.context.turns() if t["id"] == turn_id), None)
-        if turn is None or not self.context.rewind(turn_id):
-            return False
-        self._reset_live_state()
-        self._cache_tracker = None
+        session_id = sanitize_session_id(session_id or self._session_id)
+        turn = next((t for t in self.session_turns(session_id) if t["id"] == turn_id), None)
+        if turn is None:
+            return None
+        if session_id not in self._session_contexts:
+            self._session_contexts[session_id] = self._load_session_context(session_id)
+        context = self._session_contexts[session_id]
+        if not context.rewind(turn_id):
+            return None
+        self._session_cache_trackers.pop(session_id, None)
+        if context is self.context:
+            self._reset_live_state()
+            self._cache_tracker = None
         file_base = self._plan_file_base_path()
         if file_base:
             try:
-                forget_task_workspaces_since(file_base, self._session_id, turn["sent_at"])
+                forget_task_workspaces_since(file_base, session_id, turn["sent_at"])
             except (OSError, ValueError):
                 logger.warning("rewind: could not update the session's workspaces", exc_info=True)
         # Taken from the session's list again when the next task starts.
-        self.context.set_environment_state("active_workspace", None)
-        self.save_context_snapshot()
-        logger.info(f"Rewound {self._session_id} to before {turn_id}")
+        context.set_environment_state("active_workspace", None)
+        if self._persist_context:
+            context.checkpoint()
+        logger.info(f"Rewound {session_id} to before {turn_id}")
+        return turn
+
+    async def session_at_rest(self, session_id: str, timeout: float = 5.0) -> bool:
+        """Wait for a run that has just ended to let go of a session's context."""
+        context = self._session_contexts.get(sanitize_session_id(session_id))
+        deadline = time.monotonic() + timeout
+        while context is self.context and self._run_lock.locked():
+            if time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.02)
         return True
 
     def _materialize_session_for_task(self) -> None:
@@ -5415,7 +5434,7 @@ Use the FULL PATH shown above when calling read_file."""
         reasoning_effort: Optional[str] = None,
         context_window: Optional[int] = None,
         compact_at: Optional[int] = None,
-        rewind_to: Optional[str] = None,
+        turn_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Run agent on a task with streaming output.
 
@@ -5430,8 +5449,7 @@ Use the FULL PATH shown above when calling read_file."""
                 when the size of its model is not known.
             compact_at: Tokens at which this run summarizes older messages;
                 ``None`` keeps the configured limits.
-            rewind_to: Go back to before this message first (see
-                :meth:`rewind`); the run ends in an error if it is gone.
+            turn_id: Names this message for :meth:`rewind` later.
 
         Yields:
             Events during execution:
@@ -5460,7 +5478,7 @@ Use the FULL PATH shown above when calling read_file."""
             reasoning_effort=reasoning_effort,
             context_window=context_window,
             compact_at=compact_at,
-            rewind_to=rewind_to,
+            turn_id=turn_id,
         ):
             yield event
 
@@ -5477,7 +5495,7 @@ Use the FULL PATH shown above when calling read_file."""
         reasoning_effort: Optional[str] = None,
         context_window: Optional[int] = None,
         compact_at: Optional[int] = None,
-        rewind_to: Optional[str] = None,
+        turn_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         selection = ModelSelection(
             model=model or None,
@@ -5495,9 +5513,7 @@ Use the FULL PATH shown above when calling read_file."""
                     publish_current=publish_current_session,
                     updated_by="agent-run",
                 )
-            if rewind_to and not self.rewind(rewind_to):
-                yield {"type": "error", "message": REWIND_UNAVAILABLE}
-                return
+            self._turn_id = turn_id
             self._materialize_session_for_task()
             previous_emitter = self._exec_ctx.on_tool_event
             if on_tool_event is not None:
