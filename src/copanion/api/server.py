@@ -464,6 +464,7 @@ class _TaskSession:
         # What this session's task runs on, known once the task starts.
         self.run_model: Optional[str] = None
         self.run_reasoning_effort: Optional[str] = None
+        self.run_started_at: Optional[float] = None
 
     def is_active(self) -> bool:
         return self.task is not None and not self.task.done()
@@ -698,6 +699,11 @@ class _TaskSession:
                 and event.get("type") in ("final_result", "aborted")):
             event["model"] = self.run_model
             event["reasoning_effort"] = self.run_reasoning_effort
+        # And how long it took, which such a client cannot measure.
+        if self.run_started_at and event.get("type") in ("final_result", "aborted"):
+            event.setdefault("started_at", self.run_started_at)
+            event.setdefault("finished_at", time.time())
+            self.run_started_at = None
         if mark_progress:
             self.last_progress_at = time.monotonic()
         self.append_event(event)
@@ -3121,6 +3127,7 @@ def create_app(
                     await sender.send_json_wait({
                         "type": "subscribed",
                         "active": sess.is_active(),
+                        "started_at": sess.run_started_at,
                         "replay_count": (
                             len(pending) + len(progress_restores)
                             + len(widget_restores) + len(question_restores)
@@ -3491,12 +3498,13 @@ def create_app(
                     # server defaults).
                     sess.run_model = run_choice.effective_model
                     sess.run_reasoning_effort = run_choice.effective_reasoning_effort
+                    sess.run_started_at = time.time()
                     turn_id = uuid.uuid4().hex
                     await sess.broadcast({
                         "type": "task_started",
                         "task": task,
                         "turn_id": turn_id,
-                        "started_at": time.time(),
+                        "started_at": sess.run_started_at,
                         "model": sess.run_model,
                         "reasoning_effort": sess.run_reasoning_effort,
                         # Every page that shows the conversation cuts it there.

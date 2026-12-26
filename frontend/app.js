@@ -2731,6 +2731,11 @@ function handleWebSocketMessage(data) {
                 state.waitingForHumanInput = false;
                 setActionButtonStop();
                 updateStepsStatus('running', 'Running');
+                // The start of the task is not sent again to a page that has
+                // seen it, and the page forgets it with the conversation.
+                if (!state.turnStartedAt && data.started_at) {
+                    state.turnStartedAt = Math.min(Number(data.started_at) * 1000, Date.now());
+                }
             } else {
                 const hadRunningStatus = !!stepsStatus.querySelector('.status-running');
                 const currentStatusText = (stepsStatus.textContent || '').trim();
@@ -2942,7 +2947,7 @@ function handleWebSocketMessage(data) {
 
         case 'final_result':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.content, data.steps, data.tool_calls, {used: turnModelFrom(data)});
+            finishAssistantMessage(data.content, data.steps, data.tool_calls, {used: turnModelFrom(data), ...turnTimesFrom(data)});
             updateStepsStatus('idle', 'Completed');
             state.currentTurnStep = null;
             state.currentPlan = null;
@@ -2954,7 +2959,7 @@ function handleWebSocketMessage(data) {
             
         case 'aborted':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped', used: turnModelFrom(data)});
+            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped', used: turnModelFrom(data), ...turnTimesFrom(data)});
             updateStepsStatus('idle', 'Stopped');
             state.currentTurnStep = null;
             state.currentPlan = null;
@@ -3066,6 +3071,10 @@ function handleWebSocketMessage(data) {
             // Live task plan (CLI-style). Render it in the on-going turn area.
             state.currentPlan = data.plan || null;
             renderInlinePlan();
+            break;
+
+        case 'context_usage':
+            // Shown by context_meter.js.
             break;
 
         default:
@@ -3833,12 +3842,19 @@ function turnModelFrom(data) {
     return state.turnModel;
 }
 
+// When a turn that ended while the page was elsewhere began and ended. One
+// that was watched to its end goes by the page's own clock.
+function turnTimesFrom(data) {
+    const startedAt = Number(data.started_at) * 1000, endedAt = Number(data.finished_at) * 1000;
+    return data.replayed && startedAt > 0 && endedAt >= startedAt ? {startedAt, endedAt} : {};
+}
+
 // Finish the running turn: fold its work log and show the answer under it.
 function finishAssistantMessage(content, steps, toolCalls, options = {}) {
     // Calls carried over from a split that have no bubble yet end with the turn.
     if (state.carriedCalls && state.carriedCalls.length) liveTurn();
     let assistantMsg = document.querySelector('.message.assistant.streaming');
-    const deliveredAt = new Date().toISOString();
+    const deliveredAt = new Date(options.endedAt || Date.now()).toISOString();
     const outcome = options.outcome || 'worked';
     let saved = null;
 
@@ -3863,7 +3879,7 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
         if (turn) {
             // The last thing the model wrote is usually the answer itself.
             turn.settleAgainst(content, isSameAsAnswer);
-            if (turn.hasEntries()) saved = turn.finish({outcome});
+            if (turn.hasEntries()) saved = turn.finish({outcome, startedAt: options.startedAt, endedAt: options.endedAt});
             else turn.discard();
         }
         // The streaming bubble was created when the agent started working.

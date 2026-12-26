@@ -424,6 +424,14 @@ def test_unsaved_edits_are_asked_about_before_the_conversation_or_the_page_goes(
 STARTED = 2_000_000.0  # when a task began, by the server's clock
 
 
+def _events(page, *events):
+    """Events from the server, handed over in one go as a replay is."""
+    page.evaluate(
+        "events => events.forEach(event => handleWebSocketMessage({session_id: state.sessionId, ...event}))",
+        list(events),
+    )
+
+
 # ── A tab on a file that is not there; Copy ───────────────────────────────
 
 
@@ -476,6 +484,34 @@ def test_a_file_changed_by_a_command_is_shown_as_it_is_now():
             del server.files[notes]
             page.evaluate("refreshCanvas()")
             page.wait_for_function("document.querySelector('#viewerContent').textContent.includes('deleted')")
+            assert errors == []
+            browser.close()
+    finally:
+        _stop(server, thread)
+
+
+def test_a_turn_that_ended_off_screen_keeps_its_own_times():
+    server, thread = _serve({})
+    try:
+        with sync_playwright() as playwright:
+            browser, page, errors = _open(playwright, server)
+            page.fill("#messageInput", "wait a little")
+            page.press("#messageInput", "Enter")
+            _events(page, {"type": "task_started", "task": "wait a little", "started_at": STARTED})
+            page.locator(".new-chat-btn").click()
+            page.locator("#historyList .history-item", has_text="wait a little").click()
+            _events(
+                page, {"type": "subscribed", "active": False, "replay_count": 3},
+                {"type": "tool_start", "tool_name": "execute_command", "tool_input": {"command": "sleep 65"},
+                 "tool_call_id": "c1", "replayed": True},
+                {"type": "tool_result", "tool_name": "execute_command", "tool_call_id": "c1", "output": "ok",
+                 "replayed": True},
+                {"type": "final_result", "content": "Done.", "started_at": STARTED, "finished_at": STARTED + 65,
+                 "replayed": True},
+            )
+            expect(page.locator("#messagesContainer")).to_contain_text("Worked for 1m 5s")
+            reply = page.evaluate("state.messages.at(-1)")
+            assert reply["workedMs"] == 65000 and reply["timestamp"].startswith("1970-01-24T")
             assert errors == []
             browser.close()
     finally:

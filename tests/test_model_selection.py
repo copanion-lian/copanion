@@ -665,6 +665,18 @@ def test_websocket_task_carries_model_and_effort(web):
     assert second_task == "again" and "model" not in second and "reasoning_effort" not in second
 
 
+async def test_the_event_that_ends_a_run_says_when_it_began_and_ended():
+    session = server._TaskSession("s1")
+    session.run_started_at = 1000.0
+    await session.broadcast({"type": "tool_result", "tool_name": "read_file"})
+    await session.broadcast({"type": "final_result", "content": "done"})
+    # Delivered later, by no run of this conversation (a scheduled task).
+    await session.broadcast({"type": "final_result", "content": "scheduled"})
+    tool, final, scheduled = session.events
+    assert final["started_at"] == 1000.0 and final["finished_at"] > 1000.0
+    assert "finished_at" not in tool and "finished_at" not in scheduled
+
+
 @pytest.mark.parametrize("fields, message", [
     ({"model": "not-a-model"},
      "Unknown model 'not-a-model'. Choose one of the models listed by /api/models."),

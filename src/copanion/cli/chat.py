@@ -564,6 +564,12 @@ class ChatREPL:
                 self._question.set_result(text)
                 self.renderer.render_slash_result("  ↪ Answer sent.")
                 continue
+            if text.startswith("/") and self.command_registry.is_known_command(text):
+                # Meant for the CLI, not for the model.
+                self.renderer.render_slash_result(
+                    f"  {text.split()[0]} works once the task is done. /stop ends it now."
+                )
+                continue
             try:
                 self.agent.steer(text, source="cli")
                 self.renderer.render_slash_result("  ↪ Steer queued.")

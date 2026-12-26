@@ -1340,6 +1340,35 @@ async def test_concurrent_session_bound_runs_switch_only_inside_run_lock(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_a_run_kept_waiting_by_another_one_says_so(tmp_path: Path):
+    agent = Agent(_NoopLLM(), tools=[], debug=False)
+    release_first = asyncio.Event()
+
+    class Loop:
+        async def run_events(self, task, context=None, images=None):
+            if task == "first":
+                await release_first.wait()
+            yield {"type": "final_result", "content": task, "steps": 1, "tool_calls": 0}
+
+    agent._agent_loop = Loop()
+    seen = {"first": [], "second": []}
+
+    async def run(task):
+        async for event in agent.run_stream(task, session_id=f"session_{task}"):
+            seen[task].append(event.get("message") or event["type"])
+
+    first = asyncio.create_task(run("first"))
+    await asyncio.sleep(0.01)
+    second = asyncio.create_task(run("second"))
+    await asyncio.sleep(0.01)
+    assert seen["second"] == ["Waiting for another conversation to finish…"]
+    release_first.set()
+    await asyncio.gather(first, second)
+    assert seen["second"][1:] == ["Starting task execution", "final_result"]
+    assert seen["first"] == ["final_result"]
+
+
+@pytest.mark.asyncio
 async def test_run_wrappers_preserve_legacy_run_events_override(tmp_path: Path):
     class LegacyAgent(Agent):
         async def run_events(self, task, context=None, *, images=None):
@@ -1492,32 +1521,3 @@ def test_background_job_wait_without_job_id_in_same_turn_is_blocked(tmp_path: Pa
     assert "blocked_error" in calls[1]
     assert "before a job_id was available" in calls[1]["blocked_error"]
     assert "exact returned job_id" in calls[1]["blocked_error"]
-
-
-@pytest.mark.asyncio
-async def test_a_run_kept_waiting_by_another_one_says_so(tmp_path: Path):
-    agent = Agent(_NoopLLM(), tools=[], debug=False)
-    release_first = asyncio.Event()
-
-    class Loop:
-        async def run_events(self, task, context=None, images=None):
-            if task == "first":
-                await release_first.wait()
-            yield {"type": "final_result", "content": task, "steps": 1, "tool_calls": 0}
-
-    agent._agent_loop = Loop()
-    seen = {"first": [], "second": []}
-
-    async def run(task):
-        async for event in agent.run_stream(task, session_id=f"session_{task}"):
-            seen[task].append(event.get("message") or event["type"])
-
-    first = asyncio.create_task(run("first"))
-    await asyncio.sleep(0.01)
-    second = asyncio.create_task(run("second"))
-    await asyncio.sleep(0.01)
-    assert seen["second"] == ["Waiting for another conversation to finish…"]
-    release_first.set()
-    await asyncio.gather(first, second)
-    assert seen["second"][1:] == ["Starting task execution", "final_result"]
-    assert seen["first"] == ["final_result"]

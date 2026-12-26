@@ -4,6 +4,7 @@ the next task may continue in, and how the CLI and the server ask for it."""
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -62,6 +63,7 @@ def test_a_message_the_summary_was_written_from_cannot_be_picked():
     context.conversation_history.insert(0, Message(
         role=MessageRole.USER, content="[[AGENT_HINT: Compact Boundary]] about one [[/AGENT_HINT]]",
         metadata={"compact_marker": "skill_transition"}))
+    time.sleep(0.001)  # the next message is sent later than that
     _talk(context, "two")
     assert [turn["text"] for turn in context.turns()] == ["two"]
 
