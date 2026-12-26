@@ -18,6 +18,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -480,6 +481,45 @@ def _drop_task_workspace_locked(
 
     _mutate_session_status(file_base_path, sid, update)
     return removed
+
+
+def forget_task_workspaces_since(
+    file_base_path: str | Path,
+    session_id: str,
+    since: float,
+) -> None:
+    """Stop offering the workspaces made at or after ``since`` (epoch seconds).
+
+    Used when a conversation goes back to an earlier message: the next task
+    must not take up the work of the turns that were dropped. Only the
+    session's list changes; the folders and their files stay.
+    """
+    def made_since(raw: Any) -> bool:
+        try:
+            task = json.loads(
+                (Path(raw["workspace_root"]) / "task.json").read_text(encoding="utf-8")
+            )
+            created = datetime.strptime(task["created_at"], "%Y-%m-%dT%H:%M:%S%z")
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+        return created.timestamp() >= int(since)    # written in whole seconds
+
+    def update(data: dict[str, Any]) -> None:
+        tasks = data.get("task_workspaces")
+        if not isinstance(tasks, dict):
+            return
+        dropped = [key for key, raw in tasks.items() if made_since(raw)]
+        roots = {str(tasks.pop(key).get("workspace_root") or "") for key in dropped}
+        if str(data.get("active_workspace_root") or "") in roots:
+            latest = _latest_top_level_workspace(tasks) or {}
+            data["active_workspace_root"] = latest.get("workspace_root")
+            data["active_task_id"] = latest.get("task_id")
+        if str(data.get("current_workspace_root") or "") in roots:
+            data.pop("current_workspace_root", None)
+
+    sid = sanitize_session_id(session_id)
+    if (session_root(file_base_path, sid) / "status.json").exists():
+        _mutate_session_status(file_base_path, sid, update)
 
 
 def reserve_task_workspace(

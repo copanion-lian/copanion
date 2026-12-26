@@ -116,6 +116,8 @@ class InputHandler:
         _preserve_shift_enter_sequences()
         history_path = _ensure_history_dir(os.path.expanduser(history_file))
         self.status_provider: Callable[[], str] | None = None
+        # Text the next prompt starts with, once.
+        self.draft = ""
         self._multiline = multiline
         self._completes_argument = completes_argument or (lambda line: False)
         self._kb = self._build_key_bindings()
@@ -157,8 +159,9 @@ class InputHandler:
             status = self.status_provider() if self.status_provider else ""
             return to_formatted_text(ANSI(status)) + to_formatted_text(HTML(prompt_text))
 
+        draft, self.draft = self.draft, ""
         return await self._prompt_session.prompt_async(
-            message, multiline=True, refresh_interval=0.1,
+            message, multiline=True, refresh_interval=0.1, default=draft,
         )
 
     def toggle_multiline(self) -> bool:

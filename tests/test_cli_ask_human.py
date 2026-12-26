@@ -61,6 +61,8 @@ def make_repl(monkeypatch, agent, lines):
         line = next(typed, None)
         if line is None:
             await asyncio.Event().wait()
+        if line is EOFError:
+            raise EOFError
         return line
 
     repl._next_prompt_input = next_input
