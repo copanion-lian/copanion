@@ -1,6 +1,6 @@
 """Copanion - A generalist AI agent with LLM-driven agentic loop."""
 
-__version__ = "0.1.0"
+__version__ = "1.1.0"
 __author__ = "Copanion Team"
 
 from copanion.core import (
