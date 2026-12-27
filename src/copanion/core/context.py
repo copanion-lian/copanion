@@ -10,6 +10,12 @@ from enum import Enum
 from loguru import logger
 
 
+# Why a conversation cannot go back to a message the user picked.
+REWIND_UNAVAILABLE = (
+    "This message is no longer in Copanion's context, so the conversation cannot go back to it."
+)
+
+
 class MessageRole(str, Enum):
     """Message role in conversation."""
 
@@ -156,6 +162,8 @@ class Context:
         self._pending_tool_call_ids: set = set()
         self._deferred_messages: List[Message] = []
         self.server_token_observation: Optional[ServerTokenObservation] = None
+        # What filled the window at the last model call (core/context_usage.py).
+        self.usage: Optional[Dict[str, Any]] = None
         self._checkpoint_callback: Optional[Callable[[], None]] = None
         self.snapshot_restored = False
 
@@ -186,6 +194,7 @@ class Context:
                 {"input_tokens": observation.input_tokens, "local_tokens": observation.local_tokens}
                 if observation else None
             ),
+            "usage": self.usage,
         }
 
     @classmethod
@@ -221,6 +230,8 @@ class Context:
         observation = data.get("server_token_observation")
         if observation is not None:
             context.server_token_observation = ServerTokenObservation(**observation)
+        usage = data.get("usage")
+        context.usage = usage if isinstance(usage, dict) else None
 
         # Complete interrupted assistant/tool exchanges without replaying any
         # side effect. Keep results already received and fill only missing IDs.
@@ -441,6 +452,60 @@ class Context:
         """
         return self.action_history[-n:]
 
+    def turns(self) -> List[Dict[str, Any]]:
+        """The messages that each started a task, oldest first.
+
+        Those already folded into a compaction summary are not among them, nor
+        those older than one: it was written with them at hand and would still
+        tell of them. ``id`` names the message for :meth:`rewind`.
+        """
+        from copanion.core.fragments import is_framework_context
+        from copanion.core.multimodal import content_text
+
+        compacted_at = max(
+            (m.timestamp for m in self.conversation_history if m.metadata.get("compact_marker")),
+            default=None,
+        )
+        return [
+            {
+                "id": self._turn_id(message),
+                "text": content_text(message.content),
+                "sent_at": message.timestamp.timestamp(),
+            }
+            for message in self.conversation_history
+            if message.role == MessageRole.USER
+            # Guidance typed while a task ran belongs to that task.
+            and message.metadata.get("source") != "live_steer"
+            and not is_framework_context(message)
+            and (compacted_at is None or message.timestamp > compacted_at)
+        ]
+
+    @staticmethod
+    def _turn_id(message: Message) -> str:
+        """The id its sender gave the message, else the time it was added."""
+        return message.metadata.get("turn_id") or message.timestamp.isoformat()
+
+    def rewind(self, turn_id: str) -> bool:
+        """Drop the message ``turn_id`` names and everything after it."""
+        if turn_id not in {turn["id"] for turn in self.turns()}:
+            return False
+        history = self.conversation_history
+        start = next(i for i, m in enumerate(history) if self._turn_id(m) == turn_id)
+        since = history[start].timestamp
+        self.conversation_history = history[:start]
+        self.interaction_history = [m for m in self.interaction_history if m.timestamp < since]
+        self._full_history = [m for m in self._full_history if m.timestamp < since]
+        self.action_history = [call for call in self.action_history if call.timestamp < since]
+        self._pending_tool_call_ids.clear()
+        self._deferred_messages.clear()
+        self._task_start_index = len(self._full_history)
+        self._task_action_start_index = len(self.action_history)
+        # Both describe a prompt that no longer exists.
+        self.server_token_observation = None
+        self.usage = None
+        self.checkpoint()
+        return True
+
     def clear_history(self) -> None:
         """Clear all history."""
         self.conversation_history = []
@@ -448,6 +513,7 @@ class Context:
         self.action_history = []
         self.interaction_history = []
         self.server_token_observation = None
+        self.usage = None
         self._pending_tool_call_ids.clear()
         self._deferred_messages.clear()
         self.checkpoint()

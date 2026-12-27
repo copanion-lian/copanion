@@ -1,4 +1,4 @@
-"""Editing commands: /retry, /edit, /copy."""
+"""Editing commands: /retry, /rewind, /copy."""
 
 from __future__ import annotations
 
@@ -24,6 +24,53 @@ class RetryCommand(SlashCommand):
         # Mark for retry — the REPL loop will pick this up
         repl._retry_input = last_input
         return SlashResult(text=f"↻ Retrying: {last_input[:80]}…")
+
+
+class RewindCommand(SlashCommand):
+    name = "rewind"
+    description = "Go back to an earlier message, edit it and send it again"
+    usage = "/rewind [number]"
+    category = "Editing"
+    completes_argument = True
+
+    @staticmethod
+    def _turns(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+        """The messages to go back to, the last one first, as they were typed."""
+        context = getattr(ctx.get("agent"), "context", None)
+        typed = getattr(ctx.get("repl"), "typed_as", {})
+        turns = context.turns() if context is not None else []
+        return [{**turn, "text": typed.get(turn["text"], turn["text"])} for turn in reversed(turns)]
+
+    @staticmethod
+    def _line(text: str, width: int = 70) -> str:
+        line = " ".join(text.split())
+        return line if len(line) <= width else line[: width - 1] + "…"
+
+    async def argument_choices(self, ctx: dict[str, Any]) -> list[tuple[str, str]]:
+        return [(str(n), self._line(turn["text"])) for n, turn in enumerate(self._turns(ctx), 1)]
+
+    async def execute(self, args: str, ctx: dict[str, Any]) -> SlashResult:
+        turns = self._turns(ctx)
+        if not turns:
+            return SlashResult(text="No message to go back to.", is_error=True)
+        value = args.strip()
+        if not value:
+            lines = [f"  {n}. {self._line(turn['text'])}" for n, turn in enumerate(turns, 1)]
+            return SlashResult(text="\n".join([
+                "Your messages, the last one first:", *lines, "Go back to one with /rewind <number>.",
+            ]))
+        if not value.isdigit() or not 1 <= int(value) <= len(turns):
+            return SlashResult(text=f"Usage: {self.usage}, from 1 to {len(turns)}", is_error=True)
+        turn = turns[int(value) - 1]
+        if not ctx["agent"].rewind(turn["id"]):
+            return SlashResult(text="That message is no longer in the context.", is_error=True)
+        prompt = ctx.get("input_handler")
+        if prompt is not None:
+            prompt.draft = turn["text"]
+        return SlashResult(text=(
+            "✓ Back to before that message. It is in the prompt to edit and send. "
+            "Files stay as they are."
+        ))
 
 
 class CopyCommand(SlashCommand):

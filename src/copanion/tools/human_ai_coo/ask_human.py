@@ -182,7 +182,7 @@ class AskHumanTool(BaseTool):
 
         full_prompt = question
         if context:
-            full_prompt = f"[Context: {context}]\n\n{question}"
+            full_prompt = f"{context}\n\n{question}"
 
         logger.info(f"ask_human: waiting for user input — {question[:500]}")
 

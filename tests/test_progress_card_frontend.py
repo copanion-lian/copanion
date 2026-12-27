@@ -47,7 +47,7 @@ def test_saved_theme_applies_without_waiting_for_app_script(theme):
             page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
             for _ in range(2):
                 assert page.evaluate("document.documentElement.dataset.theme") == theme
-                expected = "rgb(255, 255, 255)" if theme == "light" else "rgb(5, 5, 7)"
+                expected = "rgb(255, 255, 255)" if theme == "light" else "rgb(19, 21, 19)"
                 assert page.evaluate("getComputedStyle(document.body).backgroundColor") == expected
                 page.reload(wait_until="load")
             browser.close()

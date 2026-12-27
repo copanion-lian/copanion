@@ -22,6 +22,12 @@ class SlashCommand(ABC):
     description: str = ""
     usage: Optional[str] = None
     category: str = "General"
+    # True when ``argument_choices`` has something to offer after the name.
+    completes_argument: bool = False
+
+    async def argument_choices(self, context: dict[str, Any]) -> list[tuple[str, str]]:
+        """Values the argument can take, each with a short note, for completion."""
+        return []
 
     @abstractmethod
     async def execute(self, args: str, context: dict[str, Any]) -> SlashResult:
