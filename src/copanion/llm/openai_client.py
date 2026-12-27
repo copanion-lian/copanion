@@ -522,6 +522,24 @@ def _is_reasoning_effort_value_error(err_str: str, effort: str) -> bool:
     )
 
 
+_REJECTED_PARAMETER = re.compile(
+    r"\b(?:unsupported|unknown|unrecognized|unexpected) (?:request )?(?:parameter|argument)\b"
+    r"|\bunsupported value\b",
+    re.IGNORECASE,
+)
+
+
+def _is_parameter_rejection(exc: Exception) -> bool:
+    """True when the provider says it rejected a parameter of the request.
+
+    Such a request fails the same way on every attempt. Some gateways pass an
+    upstream 400 on with a 5xx status, where it looks like a transient server
+    error; recognising it lets the caller adjust the request at once instead
+    of waiting out the retry backoff first.
+    """
+    return bool(_temperature_error_kind(exc)) or bool(_REJECTED_PARAMETER.search(str(exc)))
+
+
 def _provider_error_param(exc: Exception) -> str:
     """Extract the rejected request parameter from common SDK error shapes."""
     param = getattr(exc, "param", None)
@@ -1059,6 +1077,8 @@ class OpenAIClient(LLMClient):
             "reasoning" not in kwargs
             and temperature is not None
             and self._supports_custom_temperature
+            and self._reasoning_capability_key
+            not in _TEMPERATURE_UNSUPPORTED_ENDPOINTS
         ):
             kwargs["temperature"] = temperature
         if response_format:
@@ -1082,6 +1102,22 @@ class OpenAIClient(LLMClient):
                 ):
                     adjusted.add("temperature")
                     kwargs.pop("temperature", None)
+                    if temperature_error == "unsupported":
+                        # Same as the chat path: remember it, or every later
+                        # call pays for the rejection again.
+                        self._supports_custom_temperature = False
+                        _TEMPERATURE_UNSUPPORTED_ENDPOINTS.add(
+                            self._reasoning_capability_key
+                        )
+                        logger.warning(
+                            f"Model '{self.model}' rejected custom temperature; "
+                            "omitting it for subsequent calls"
+                        )
+                    else:
+                        logger.warning(
+                            f"Model '{self.model}' rejected this temperature value; "
+                            "retrying the current call without it"
+                        )
                     continue
                 if (
                     "text" not in adjusted
@@ -1139,6 +1175,10 @@ class OpenAIClient(LLMClient):
             return True
         if _is_provider_overload(exc):
             return True
+        if isinstance(exc, openai.APIStatusError) and _is_parameter_rejection(exc):
+            # A gateway may report the upstream's 400 as a 500. Retrying the
+            # same request cannot help; the caller drops the parameter.
+            return False
         if isinstance(exc, openai.InternalServerError):
             return True
         if isinstance(exc, LLMError) and str(exc).startswith(
