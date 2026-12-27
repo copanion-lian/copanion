@@ -36,8 +36,11 @@ RAW_ROUTE = "/workspace/raw"
 # ``allow-same-origin`` the page gets an opaque origin, so it cannot read the
 # app's storage, even when it is opened in a tab of its own rather than inside
 # the panel's iframe. RefuseSandboxedPages keeps it from calling the API.
+# ``connect-src`` keeps its scripts from sending what they read to other sites;
+# a page can still fetch a data file that lies beside it.
 PREVIEW_SANDBOX_CSP = (
-    "sandbox allow-scripts allow-popups allow-forms allow-modals allow-downloads"
+    "sandbox allow-scripts allow-popups allow-forms allow-modals allow-downloads; "
+    "connect-src 'self' data: blob:"
 )
 
 # Added to an HTML page shown in the panel. A frame's events stay inside it, so
@@ -310,8 +313,20 @@ def build_panel_page_response(file_path: Path, kind: RawFileKind) -> Optional[Re
 
 # ── Keeping previewed pages away from the API ───────────────────────────
 
-# What a sandboxed page may still read: the files next to it and the fonts.
-_SANDBOX_READABLE = ("/workspace/raw/", "/chat-static/")
+# What a sandboxed page may still read: the files of a task's workspace and the
+# app's static files. The rest of FILE_BASE_PATH is private to the app: a
+# session's folder holds the conversation itself (context.json), beside the
+# folder of its workspaces.
+_SANDBOX_READABLE = re.compile(
+    r"/chat-static/|/workspace/raw/(?:sessions/[^/]+/)?workspaces/[^/]+/"
+)
+
+
+def _sandbox_may_read(path: str) -> bool:
+    # A browser has resolved ``..`` already, unless it was sent encoded.
+    if ".." in path.replace("\\", "/").split("/"):
+        return False
+    return _SANDBOX_READABLE.match(path) is not None
 
 
 class RefuseSandboxedPages:
@@ -345,7 +360,7 @@ class RefuseSandboxedPages:
         return not (
             scope["type"] == "http"
             and scope["method"] in ("GET", "HEAD")
-            and scope["path"].startswith(_SANDBOX_READABLE)
+            and _sandbox_may_read(scope["path"])
         )
 
 

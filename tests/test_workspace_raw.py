@@ -303,11 +303,35 @@ def test_a_previewed_page_cannot_use_the_api(workspace, make_app):
     assert closed.value.code == 1008
 
 
-def test_a_previewed_page_still_loads_its_own_files(workspace, client):
-    _write(workspace, "ws/app.js", "export default 1;\n")
+@pytest.mark.parametrize("folder", ["sessions/s1/workspaces/T001__a", "workspaces/a"])
+def test_a_previewed_page_still_loads_its_own_files(workspace, client, folder):
+    _write(workspace, f"{folder}/app.js", "export default 1;\n")
     # A module script or a font is requested with the page's own origin.
-    response = client.get("/workspace/raw/ws/app.js", headers={"origin": "null"})
+    response = client.get(f"/workspace/raw/{folder}/app.js", headers={"origin": "null"})
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] in ("*", "null")
     # Any other caller is served as before.
     assert client.get("/workspace/files", headers={"origin": "http://localhost:3000"}).status_code == 200
+
+
+@pytest.mark.parametrize("path", [
+    "sessions/s1/context.json",
+    "sessions/s1/workspaces/T001__a/%2e%2e/%2e%2e/context.json",
+    "sessions/s1/workspaces/T001__a/..%5c..%5ccontext.json",
+    "sessions/s1/user-files/notes.txt",
+    "logs/agent-logs/task.json",
+])
+def test_a_previewed_page_cannot_read_the_conversation(workspace, client, path):
+    for name in ("sessions/s1/context.json", "sessions/s1/user-files/notes.txt", "logs/agent-logs/task.json"):
+        _write(workspace, name, "private")
+    _write(workspace, "sessions/s1/workspaces/T001__a/page.html", "<p>x</p>")
+    refused = client.get(f"/workspace/raw/{path}", headers={"origin": "null"})
+    assert refused.status_code == 403 and "private" not in refused.text
+    assert "access-control-allow-origin" not in refused.headers
+
+
+def test_a_previewed_page_sends_nothing_to_other_sites(workspace, client):
+    _write(workspace, "workspaces/a/page.html", "<p>x</p>")
+    for query in ("", "?panel=1"):
+        policy = client.get(f"/workspace/raw/workspaces/a/page.html{query}").headers["content-security-policy"]
+        assert "connect-src 'self' data: blob:" in policy
