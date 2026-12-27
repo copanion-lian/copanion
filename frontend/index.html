@@ -25,7 +25,7 @@
     <script async src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js" integrity="sha384-948ahk4ZmxYVYOc+rxN1H2gM1EJ2Duhp7uHtZ4WSLkV4Vtx5MUqnV+l7u9B+jFv+" crossorigin="anonymous"></script>
     <script async src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
     <script async src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.13.0/highlight.min.js" integrity="sha384-UMsiOjbmGv1ol2vjUtOTDPN71jmOgxg9XMx1COgalJlvYvOoWBCdSHphcif+1FuY" crossorigin="anonymous"></script>
-    <link rel="stylesheet" href="/chat-static/styles.css?v=20261222h">
+    <link rel="stylesheet" href="/chat-static/styles.css?v=20261227a">
 </head>
 <body>
     <div class="chat-container">
@@ -52,6 +52,10 @@
                     </div>
                 </div>
             </div>
+            <div class="history-menu" id="historyMenu" popover="auto">
+                <button type="button" data-action="rename" onclick="pickHistoryMenu('rename')">Rename</button>
+                <button type="button" data-action="delete" onclick="pickHistoryMenu('delete')">Delete</button>
+            </div>
             <div class="sidebar-footer">
                 <div class="status-item" title="Connection to the Copanion server">
                     <span class="status-dot" id="statusDot"></span>
@@ -66,9 +70,6 @@
                     <button class="footer-btn" onclick="openTokenUsage()" title="Token usage" aria-label="Token usage" id="tokenUsageBtn">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
                     </button>
-                    <a class="footer-btn" href="/docs" target="_blank" rel="noopener" title="API docs" aria-label="API docs">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5V5a2 2 0 0 1 2-2h14v16H6.5A2.5 2.5 0 0 0 4 21.5v0A2.5 2.5 0 0 0 6.5 24"/><path d="M8 7h8M8 11h6"/></svg>
-                    </a>
                 </div>
             </div>
         </aside>
@@ -190,6 +191,10 @@
                                 </div>
                             </div>
                             <div class="composer-right" id="composerControls">
+                                <button type="button" class="context-btn" id="contextBtn" popovertarget="contextPanel" title="Context" aria-label="Context" aria-haspopup="dialog" aria-expanded="false" hidden>
+                                    <svg viewBox="0 0 20 20" fill="none" stroke-width="2.25" aria-hidden="true"><circle class="context-ring" cx="10" cy="10" r="7"/><circle class="context-arc" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 10 10)"/></svg>
+                                </button>
+                                <div class="context-panel" id="contextPanel" popover="auto" role="dialog" aria-label="Context" tabindex="-1"></div>
                                 <button class="action-btn" id="actionBtn" onclick="handleActionClick(event)" data-state="send" title="Send message" aria-label="Send message">
                                     <svg class="icon-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>
                                     <svg class="icon-stop" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
@@ -208,7 +213,7 @@
                 </div>
             </main>
 
-            <!-- Activity: the plan, subagents and background commands (activity.js) -->
+            <!-- Activity: subagents, background commands, files and pages (activity.js) -->
             <aside class="activity-panel" id="activityPanel" aria-label="Activity" hidden>
                 <div class="activity-header">
                     <h2>Activity</h2>
@@ -323,13 +328,16 @@
     </div>
 
     <script src="/chat-static/tooltip.js?v=20261222f"></script>
-    <script src="/chat-static/markdown.js?v=20261222a"></script>
-    <script src="/chat-static/transcript.js?v=20261222h"></script>
+    <script src="/chat-static/markdown.js?v=20261226a"></script>
+    <script src="/chat-static/transcript.js?v=20261226a"></script>
     <script src="/chat-static/zoom.js?v=20261223a"></script>
     <script src="/chat-static/pdf_view.js?v=20261223a"></script>
-    <script src="/chat-static/preview.js?v=20261222h"></script>
-    <script src="/chat-static/activity.js?v=20261222h"></script>
+    <script src="/chat-static/preview.js?v=20261226a"></script>
+    <script src="/chat-static/activity.js?v=20261224a"></script>
     <script src="/chat-static/ws_recovery.js?v=20260818b"></script>
-    <script src="/chat-static/app.js?v=20261222h"></script>
+    <script src="/chat-static/model_picker.js?v=20261225b"></script>
+    <script src="/chat-static/context_meter.js?v=20261225b"></script>
+    <script src="/chat-static/message_edit.js?v=20261226a"></script>
+    <script src="/chat-static/app.js?v=20261227a"></script>
 </body>
 </html>

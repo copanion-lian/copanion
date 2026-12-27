@@ -27,6 +27,7 @@ from copanion.core.runtime.output import (
     build_provider_failure_summary,
     sanitize_final_response,
 )
+from copanion.core.runtime.planning import public_plan
 from copanion.core.runtime.profiles import (
     AgentProfile,
     allowed_tool_names_for_profile,
@@ -945,28 +946,25 @@ class AgentLoopControlService:
         plan = getattr(self.agent, "_current_plan", None)
         if not plan:
             return None
-        payload = plan.to_dict()
-        public_projection = {
-            "goal": payload.get("goal"),
-            "time_strategy": payload.get("time_strategy"),
-            "steps": [
-                {
-                    key: step.get(key)
-                    for key in (
-                        "id",
-                        "description",
-                        "status",
-                        "result",
-                        "blocked_reason",
-                    )
-                    if step.get(key) is not None
-                }
-                for step in (payload.get("steps") or [])
-                if isinstance(step, dict)
-            ],
-        }
+        public_projection = public_plan(plan)
         if public_projection == self._last_plan_payload:
             return None
+        payload = plan.to_dict()
+        # A follow-up request continues the plan an earlier one left in the
+        # workspace. The model needs all of it; whoever watches this run sees
+        # only what is left for it to do, and only once it takes the plan up.
+        before = getattr(self.agent, "_plan_before_run", None)
+        if before is not None:
+            plan_then, finished_then = before
+            if public_projection == plan_then:
+                return None
+            payload["steps"] = [
+                step for step in payload["steps"]
+                if step["status"] not in ("done", "skipped")
+                or (step["id"], step["description"]) not in finished_then
+            ]
+            if not payload["steps"] and self._last_plan_payload is None:
+                return None
         self._last_plan_payload = public_projection
         return {"type": "plan_update", "plan": payload}
 

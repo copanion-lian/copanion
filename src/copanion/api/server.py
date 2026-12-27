@@ -24,6 +24,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from loguru import logger
 
+from copanion import __version__
 from copanion.core.bootstrap import (
     bootstrap_agent,
     create_browser_context,
@@ -34,6 +35,13 @@ from copanion.core.side_channel import OrderedSideChannel
 from copanion.tools.iai_widget import validate_widget_return, widget_input_fn_var
 from copanion.research.live_viewer import public_base as research_viewer_base
 from copanion.contracts.events import workflow_shape_signature
+from copanion.core.context import REWIND_UNAVAILABLE
+from copanion.llm.model_catalog import ModelCatalog, ModelSelectionError
+from copanion.llm.model_selection import (
+    COMPACT_AT_RANGE,
+    CONTEXT_WINDOW_RANGE,
+    token_setting,
+)
 from copanion.utils.config import get_settings
 from copanion.utils.atomic import atomic_write_text
 from copanion.utils.downloads import download_url_for_path
@@ -454,6 +462,10 @@ class _TaskSession:
         self._pending_question: tuple[dict, asyncio.Future] | None = None
         self._question_lock = asyncio.Lock()
         self.workspace_path: str | None = None
+        # What this session's task runs on, known once the task starts.
+        self.run_model: Optional[str] = None
+        self.run_reasoning_effort: Optional[str] = None
+        self.run_started_at: Optional[float] = None
 
     def is_active(self) -> bool:
         return self.task is not None and not self.task.done()
@@ -498,7 +510,9 @@ class _TaskSession:
                     oldest = next(iter(self._progress_card_history))
                     self._progress_card_history.pop(oldest, None)
                     self._resolved_progress_cards.discard(oldest)
-                self._progress_card_history[card_id] = copy.deepcopy(event)
+                self._progress_card_history[card_id] = {
+                    **copy.deepcopy(event), "shown_at": time.time(),
+                }
         if event_type == "plan_update" and isinstance(event.get("plan"), dict):
             self._latest_plan = dict(event["plan"])
         elif event_type == "workflow_status":
@@ -678,6 +692,19 @@ class _TaskSession:
         event["stream_id"] = self.stream_id
         event["seq"] = self._next_seq
         self._next_seq += 1
+        # The event that ends the run says what the run used. A client that
+        # was not there for the start of it (reloaded since, or showing
+        # another conversation at the time) can then still name the model
+        # under the answer.
+        if (self.run_model and "model" not in event
+                and event.get("type") in ("final_result", "aborted")):
+            event["model"] = self.run_model
+            event["reasoning_effort"] = self.run_reasoning_effort
+        # And how long it took, which such a client cannot measure.
+        if self.run_started_at and event.get("type") in ("final_result", "aborted"):
+            event.setdefault("started_at", self.run_started_at)
+            event.setdefault("finished_at", time.time())
+            self.run_started_at = None
         if mark_progress:
             self.last_progress_at = time.monotonic()
         self.append_event(event)
@@ -1092,6 +1119,18 @@ def _load_progress_card_state_sync(
         str(progress_id) for progress_id in resolved if progress_id
     )
     return loaded
+
+
+def _drop_progress_cards_since_sync(session_id: str, since: float) -> None:
+    """Forget the saved cards of turns that a conversation went back over."""
+    saved = _TaskSession(session_id)
+    if not _load_progress_card_state_sync(saved):
+        return
+    saved._progress_card_history = {
+        card_id: event for card_id, event in saved._progress_card_history.items()
+        if (event.get("shown_at") or since) < since
+    }
+    _persist_progress_card_state_sync(saved)
 
 
 def _prune_terminal_sessions_sync(
@@ -1576,7 +1615,7 @@ def create_app(
     app = FastAPI(
         title="Copanion API",
         description="API for generalist AI agent",
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
 
@@ -1655,7 +1694,7 @@ def create_app(
             # Fallback to JSON response if no UI file
             return {
                 "message": "Copanion API",
-                "version": "0.1.0",
+                "version": __version__,
                 "description": "API for generalist AI agent",
                 "endpoints": {
                     "health": "/health - Health check endpoint",
@@ -1711,7 +1750,7 @@ def create_app(
         )
         return HealthCheckResponse(
             status="degraded" if stalled_tasks else "healthy",
-            version="0.1.0",
+            version=__version__,
             tools_count=len(agent.tools) if agent else 0,
             llm_configured=components.llm_client is not None if components else False,
             active_tasks=len(active_sessions),
@@ -1753,6 +1792,29 @@ def create_app(
         shared_state["task_sessions"].pop(session_id, None)
         return {"session_id": session_id, "deleted": True}
 
+    @app.get("/sessions/running")
+    async def running_sessions():
+        """The conversations with a task under way: running, queued or asking."""
+        agent = getattr(shared_state.get("components"), "agent", None)
+        is_running = getattr(agent, "is_running", lambda run_task: True)
+        running = {}
+        for session_id, session in shared_state["task_sessions"].items():
+            if not session.is_active() or session.terminal_event_delivered():
+                continue
+            if session.pending_question() is not None:
+                running[session_id] = "question"
+            else:
+                running[session_id] = "running" if is_running(session.task) else "queued"
+        return {"running": running}
+
+    @app.get("/sessions/{session_id}/turns")
+    async def session_turns(session_id: str):
+        """The messages this conversation can go back to, oldest first."""
+        agent = getattr(shared_state.get("components"), "agent", None)
+        if agent is None:
+            raise HTTPException(status_code=503, detail="Agent not initialized")
+        return {"turns": agent.session_turns(session_id)}
+
     @app.post("/sessions/{session_id}/abort")
     async def abort_session(session_id: str):
         """Cancel a specific active task and wait for its terminal cleanup."""
@@ -1785,6 +1847,29 @@ def create_app(
             "stopped": True,
             "terminal_event_delivered": session.terminal_event_delivered(),
         }
+
+    def _model_catalog() -> Optional[ModelCatalog]:
+        """Model list for the picker, bound to the agent's LLM client."""
+        components = shared_state.get('components')
+        agent = components.agent if components else None
+        if not agent:
+            return None
+        llm_client = getattr(components, 'llm_client', None)
+        if llm_client is None:
+            llm_client = getattr(agent, 'llm_client', None)
+        catalog = shared_state.get('model_catalog')
+        if catalog is None or catalog.llm_client is not llm_client:
+            catalog = ModelCatalog(llm_client)
+            shared_state['model_catalog'] = catalog
+        return catalog
+
+    @app.get("/api/models")
+    async def list_models(refresh: bool = False):
+        """Models and reasoning efforts a run can select (WebUI picker)."""
+        catalog = _model_catalog()
+        if catalog is None:
+            raise HTTPException(status_code=500, detail="Agent not initialized")
+        return await catalog.get(refresh=refresh)
 
     @app.get("/background-tasks")
     async def background_tasks(session_id: str = ""):
@@ -1863,6 +1948,13 @@ def create_app(
         if not agent:
             raise HTTPException(status_code=500, detail="Agent not initialized")
 
+        try:
+            run_choice = await _model_catalog().resolve(
+                request.model, request.reasoning_effort
+            )
+        except ModelSelectionError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
         viewer_token = research_viewer_base.set(str(http_request.base_url))
         try:
             logger.info(f"Running task: {request.task}")
@@ -1878,6 +1970,11 @@ def create_app(
             run_kwargs = {"images": request.images}
             if request.session_id:
                 run_kwargs["session_id"] = request.session_id
+            # Per-run model / reasoning effort; absent keeps the defaults.
+            if run_choice.model:
+                run_kwargs["model"] = run_choice.model
+            if run_choice.reasoning_effort:
+                run_kwargs["reasoning_effort"] = run_choice.reasoning_effort
             result = await agent.run(request.task, **run_kwargs)
 
             return RunTaskResponse(
@@ -2578,7 +2675,14 @@ def create_app(
             except Exception as e:
                 logger.warning(f"Failed to flush pending deliveries: {e}")
 
-        async def run_agent_task(session: _TaskSession, task_content: str, images=None):
+        async def run_agent_task(
+            session: _TaskSession,
+            task_content: str,
+            images=None,
+            run_choice=None,
+            context_choice=None,
+            turn_id=None,
+        ):
             """Run the agent task and broadcast each event through the session.
 
             The agent task is intentionally decoupled from the lifetime of any
@@ -2588,6 +2692,9 @@ def create_app(
 
             ``images`` carries optional native image attachments for the user
             turn (paths / URLs / objects), forwarded to the model backbone.
+            ``run_choice`` carries the model / reasoning effort selected for
+            this run only, ``context_choice`` its context settings.
+            ``turn_id`` names the message, so that it can be gone back to.
             """
             side_channel = None
             terminal_cleanup = None
@@ -2652,12 +2759,24 @@ def create_app(
                 file_changes = AgentFileChangeTracker()
                 announced_workspace: str | None = None
 
+                selection_kwargs = {}
+                if run_choice is not None and run_choice.model:
+                    selection_kwargs["model"] = run_choice.model
+                if run_choice is not None and run_choice.reasoning_effort:
+                    selection_kwargs["reasoning_effort"] = run_choice.reasoning_effort
+                selection_kwargs.update(
+                    {name: value for name, value in (context_choice or {}).items() if value}
+                )
+                if turn_id:
+                    selection_kwargs["turn_id"] = turn_id
+
                 async for event in agent.run_stream(
                     task_content,
                     images=images,
                     session_id=session.session_id,
                     publish_current_session=True,
                     on_tool_event=side_channel.emit,
+                    **selection_kwargs,
                 ):
                     logger.debug(f"Sending WebSocket event: {event.get('type')}")
                     # A run stopped while it was queued behind another
@@ -3024,6 +3143,7 @@ def create_app(
                     await sender.send_json_wait({
                         "type": "subscribed",
                         "active": sess.is_active(),
+                        "started_at": sess.run_started_at,
                         "replay_count": (
                             len(pending) + len(progress_restores)
                             + len(widget_restores) + len(question_restores)
@@ -3293,6 +3413,27 @@ def create_app(
                     })
                     continue
 
+                # Per-run model / reasoning effort. Checked before the session
+                # is touched, so a rejected request never aborts a running task.
+                try:
+                    run_choice = await _model_catalog().resolve(
+                        data.get("model"), data.get("reasoning_effort")
+                    )
+                    context_choice = {
+                        "context_window": token_setting(
+                            "context_window", data.get("context_window"), CONTEXT_WINDOW_RANGE
+                        ),
+                        "compact_at": token_setting(
+                            "compact_at", data.get("compact_at"), COMPACT_AT_RANGE
+                        ),
+                    }
+                except (ModelSelectionError, ValueError) as e:
+                    await sender.send_json({
+                        "type": "error",
+                        "message": str(e),
+                    })
+                    continue
+
                 # Get session ID from request (for file uploads / resume)
                 session_id = data.get("session_id", "default")
                 _set_active_webui_session(shared_state, session_id, sender)
@@ -3306,6 +3447,27 @@ def create_app(
                     # If there's already a running task for this session, abort it
                     # so the new task can take over.
                     existing = sessions.get(session_id)
+                    # An edited message: the conversation goes back to it.
+                    # Refused before anything is touched when it cannot.
+                    rewind_turn = None
+                    if data.get("rewind_to"):
+                        refused = None
+                        if (existing and existing.is_active()
+                                or not await agent.session_at_rest(session_id)):
+                            refused = "Stop the running task before editing a message."
+                        else:
+                            # Done here and not in the run, which may wait for
+                            # another conversation's and be stopped before it
+                            # begins: the pages are about to cut their threads.
+                            rewind_turn = agent.rewind(data["rewind_to"], session_id)
+                            if rewind_turn is None:
+                                refused = REWIND_UNAVAILABLE
+                        if refused:
+                            await sender.send_json({"type": "rewind_refused", "message": refused})
+                            continue
+                        await asyncio.to_thread(
+                            _drop_progress_cards_since_sync, session_id, rewind_turn["sent_at"],
+                        )
                     if existing and existing.is_active():
                         # ``run_task``: only this session's own run is replaced.
                         # It may be queued behind another conversation's run, or
@@ -3348,10 +3510,23 @@ def create_app(
                     # Without this, only assistant-side events are buffered
                     # and a refresh after a long task that completed offline
                     # leaves nothing in the chat history list.
+                    # What this run really uses (the request's choice, else the
+                    # server defaults).
+                    sess.run_model = run_choice.effective_model
+                    sess.run_reasoning_effort = run_choice.effective_reasoning_effort
+                    sess.run_started_at = time.time()
+                    turn_id = uuid.uuid4().hex
                     await sess.broadcast({
                         "type": "task_started",
                         "task": task,
-                        "started_at": time.time(),
+                        "turn_id": turn_id,
+                        "started_at": sess.run_started_at,
+                        "model": sess.run_model,
+                        "reasoning_effort": sess.run_reasoning_effort,
+                        # Every page that shows the conversation cuts it there.
+                        **({"rewound": {
+                            **rewind_turn, "message_at": data.get("message_at"),
+                        }} if rewind_turn else {}),
                     })
 
                     # Send status (also seeds the buffer so a reconnecting client
@@ -3369,7 +3544,10 @@ def create_app(
                     widget_token = widget_input_fn_var.set(sess.request_widget)
                     try:
                         sess.task = asyncio.create_task(
-                            run_agent_task(sess, task, task_images)
+                            run_agent_task(
+                                sess, task, task_images, run_choice, context_choice,
+                                turn_id,
+                            )
                         )
                     finally:
                         widget_input_fn_var.reset(widget_token)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -9,6 +10,8 @@ import pytest
 from copanion.core.agent import Agent
 from copanion.core.completion.decision import CompletionDecision, CompletionStatus
 from copanion.core.plan import PlanEvidence, TaskPlan
+from copanion.core.runtime.planning import public_plan
+from copanion.core.runtime.services import AgentLoopControlService
 
 
 class _NoopLLM:
@@ -216,6 +219,13 @@ async def _accept_completion(**kwargs: Any) -> CompletionDecision:
     return CompletionDecision(status=CompletionStatus.PASS, source="test")
 
 
+def _shown_plans(events: list[dict[str, Any]]) -> list[list[str]]:
+    return [
+        [step["description"] for step in event["plan"]["steps"]]
+        for event in events if event["type"] == "plan_update"
+    ]
+
+
 def _make_seed_plan(*, complete: bool = False) -> TaskPlan:
     if complete:
         plan = TaskPlan(goal="Completed product strategy report")
@@ -319,6 +329,14 @@ async def test_long_horizon_resume_reconciles_partial_plan_and_appends_extension
     assert len(steps) == 9
     assert steps[0]["result"] == "Scope locked to long-horizon AI safety deployment risks."
     assert steps[-1]["description"] == "Add deployment risk matrix requested in continuation"
+    # Viewers get this request's steps, not the four an earlier one finished.
+    assert _shown_plans(events) == [[
+        "Draft findings synthesis",
+        "Add limitations and uncertainty notes",
+        "Build final report artifact",
+        "Verify citations and factual claims",
+        "Add deployment risk matrix requested in continuation",
+    ]]
     assert payload["plan"]["goal"] == "AI safety literature review with deployment risk matrix"
 
 
@@ -357,6 +375,32 @@ async def test_long_horizon_completed_plan_is_revised_before_followup_final(tmp_
     assert len(steps) == 6
     assert steps[-1]["description"] == "Add competitor comparison requested after completion"
     assert steps[-1]["status"] == "todo"
+    assert _shown_plans(events) == [["Add competitor comparison requested after completion"]]
+
+
+def test_a_plan_left_by_an_earlier_request_shows_only_what_this_one_does():
+    agent = SimpleNamespace(_current_plan=_make_seed_plan())
+    agent._plan_before_run = (public_plan(agent._current_plan), agent._current_plan.finished_steps())
+    control = AgentLoopControlService(agent)
+
+    def shown():
+        event = control.plan_update_event(None, None)
+        return event and [(s["description"], s["status"]) for s in event["plan"]["steps"]]
+
+    # Loaded, but not taken up: nothing to show.
+    assert shown() is None
+    # A step finished during this request stays, and so does a new step that
+    # got the number of an old one.
+    plan = agent._current_plan
+    plan.steps = plan.steps[1:5]
+    plan.steps[0].description = "Search again"
+    plan.steps[-1].status = "done"
+    assert shown() == [("Search again", "done"), ("Draft findings synthesis", "done")]
+    assert shown() is None
+    # A run restored in the middle owns the whole plan.
+    agent._plan_before_run = None
+    plan.steps[-1].status = "doing"
+    assert len(shown()) == 4
 
 
 @pytest.mark.asyncio

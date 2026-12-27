@@ -234,6 +234,9 @@ class ReActLoop(LoopStrategy):
         reasoning_content = getattr(tool_calls, "reasoning_content", "")
         if reasoning_content:
             metadata["reasoning"] = reasoning_content
+        reasoning_model = getattr(tool_calls, "model", "")
+        if metadata and reasoning_model:
+            metadata["reasoning_model"] = reasoning_model
         self._services().conversation.add_assistant_turn(
             state,
             response_text,
