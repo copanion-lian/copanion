@@ -57,7 +57,8 @@ async def test_input_survives_turn_completion(submit_before_completion):
 
 
 @pytest.mark.asyncio
-async def test_eof_during_work_does_not_spin():
+async def test_eof_during_work_keeps_reading_without_spinning():
+    """Ctrl-D ends no turn: a later question still needs a reader."""
     repl = ChatREPL(_parse_chat_args([]))
     repl.renderer = Mock()
     reads = []
@@ -67,8 +68,13 @@ async def test_eof_during_work_does_not_spin():
         raise EOFError
 
     repl._read_prompt_input = read
-    await asyncio.wait_for(repl._live_steer_prompt_loop(asyncio.Event()), timeout=1)
-    assert len(reads) == 1
+    done = asyncio.Event()
+    loop = asyncio.create_task(repl._live_steer_prompt_loop(done))
+    await asyncio.sleep(0.35)
+    assert not loop.done()
+    assert 2 <= len(reads) <= 5  # one read every 0.1 s, not a busy loop
+    done.set()
+    await asyncio.wait_for(loop, timeout=1)
 
 
 @pytest.mark.asyncio
@@ -95,13 +101,15 @@ async def test_working_prompt_uses_idle_decoration():
     repl = ChatREPL(_parse_chat_args([]))
     repl.renderer = RichRenderer()
     seen = []
+    done = asyncio.Event()
 
     async def read(prompt):
         seen.append(prompt)
+        done.set()
         raise EOFError
 
     repl._read_prompt_input = read
-    await repl._live_steer_prompt_loop(asyncio.Event())
+    await asyncio.wait_for(repl._live_steer_prompt_loop(done), timeout=1)
     assert seen == [repl._format_input_prompt()]
     assert "─" in seen[0]
 

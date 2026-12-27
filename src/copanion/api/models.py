@@ -53,6 +53,18 @@ class RunTaskRequest(BaseModel):
     timeout: Optional[int] = Field(None, description="Timeout in seconds")
     temperature: Optional[float] = Field(None, description="LLM temperature")
     session_id: Optional[str] = Field(None, description="Session id to bind this run to")
+    model: Optional[str] = Field(
+        None,
+        description="Model for this run only; one of the ids from GET /api/models",
+    )
+    reasoning_effort: Optional[str] = Field(
+        None,
+        description=(
+            "Reasoning effort for this run only; one of the model's own "
+            "`reasoning_efforts` from GET /api/models, or of the general list "
+            "there when the model has none of its own"
+        ),
+    )
     images: Optional[List[Any]] = Field(
         None,
         description=(
