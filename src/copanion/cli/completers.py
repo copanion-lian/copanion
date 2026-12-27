@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterable
 
 from prompt_toolkit.completion import Completer, Completion, merge_completers
 from prompt_toolkit.document import Document
@@ -14,10 +14,32 @@ if TYPE_CHECKING:
 
 
 class SlashCompleter(Completer):
-    """Complete ``/`` commands from the registry."""
+    """Complete ``/`` commands from the registry, and the arguments some take."""
 
-    def __init__(self, registry: "SlashCommandRegistry"):
+    def __init__(
+        self,
+        registry: "SlashCommandRegistry",
+        context: Callable[[], dict[str, Any]] | None = None,
+    ):
         self._registry = registry
+        self._context = context
+
+    async def get_completions_async(
+        self, document: Document, complete_event
+    ) -> AsyncIterator[Completion]:
+        line = document.text_before_cursor.lstrip()
+        if self._context is None or not self._registry.completes_argument(line):
+            for completion in self.get_completions(document, complete_event):
+                yield completion
+            return
+        # Awaited, not run in ``get_completions``: the choices may come from
+        # the model endpoint, and typing must go on meanwhile.
+        typed = line.partition(" ")[2].lstrip()
+        choices = await self._registry.argument_choices(line, self._context())
+        matches = [choice for choice in choices if typed.lower() in choice[0].lower()]
+        matches.sort(key=lambda choice: not choice[0].lower().startswith(typed.lower()))
+        for value, note in matches:
+            yield Completion(value, start_position=-len(typed), display_meta=note)
 
     def get_completions(self, document: Document, complete_event) -> Iterable[Completion]:
         text = document.text_before_cursor.lstrip()
@@ -74,6 +96,9 @@ class AtPathCompleter(Completer):
             return
 
 
-def build_completer(registry: "SlashCommandRegistry") -> Completer:
+def build_completer(
+    registry: "SlashCommandRegistry",
+    context: Callable[[], dict[str, Any]] | None = None,
+) -> Completer:
     """Build a merged completer for slash commands and @path references."""
-    return merge_completers([SlashCompleter(registry), AtPathCompleter()])
+    return merge_completers([SlashCompleter(registry, context), AtPathCompleter()])

@@ -31,28 +31,35 @@ const state = {
     // their click was received even when the new socket also fails to
     // open (expired auth, server down, etc.).
     wsReattachFailures: 0,
-    // The right panel (workspace files and the file viewer) starts closed.
+    // The right panel (the open files) starts closed.
     stepsPanelVisible: false,
-    // True once the user closes the panel in this conversation: after that
-    // it only opens when they ask for it.
-    panelDismissed: false,
     // When the current task started (ms), for the "Working for 12s" label.
     turnStartedAt: null,
+    turnModel: null,              // {model, effort} the running task reported
     // Last text shown on the live status line; reused when the live turn is
     // re-created below a message that arrived mid-task.
     lastStatus: '',
     canvasWorkspacePath: '',  // relative path under FILE_BASE_PATH
+    // The folder was named by the server as the task's own, and nothing the
+    // task made has been seen in it yet.
+    canvasRootAnnounced: false,
+    // The folder restoreTurnFiles opened as its conversation came on screen,
+    // until the call that opens it a moment later has come by.
+    canvasReopened: '',
     canvasViewerFile: null,   // currently viewed file path
     canvasViewerRaw: '',      // raw content of viewed file
-    // Set of directory paths the user has explicitly collapsed (or that
-    // were auto-collapsed because they were too big on first render).
-    // Persists across refreshCanvas re-renders (which fire on every
-    // write_file event) so the user's expand/collapse choices stick.
-    canvasCollapsedDirs: new Set(),
-    // Track which directories we've already auto-collapsed on first
-    // sight so subsequent re-renders don't keep collapsing them after
-    // the user has manually expanded.
-    canvasAutoCollapsedSeen: new Set(),
+    // Files Copanion wrote during the running turn, and the file listing
+    // from before it started. Together they say which files to offer under
+    // the reply.
+    turnFiles: new Map(),
+    turnTreeBefore: null,
+    turnTreeRoot: '',
+    // When the task of that turn began, by the server's clock (seconds); 0
+    // while that is not known.
+    turnSince: 0,
+    // This page knows how the turn began (it sent the task, or it found the
+    // notes above in the browser's storage) and keeps the notes there.
+    turnHeld: false,
     // Editor state (Phase 1+2)
     editorMode: 'view',       // 'view' | 'edit'
     editorDirty: false,       // unsaved changes exist
@@ -67,7 +74,6 @@ const state = {
     // message in; the bubble that continues the turn takes them over.
     carriedCalls: null,
     subagentProgress: new Map(),
-    subagentProgressTruncated: false,
     theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
     conversationHistory: [],
     currentConversationId: null,
@@ -123,6 +129,7 @@ function getOrCreateSessionId() {
 // this, every tab-switch back to a completed task would re-render the
 // final assistant bubble (image, etc.), producing duplicates.
 function sendSubscribe() {
+    window.Activity?.refresh();
     if (!state.sessionId) return;
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     const cursor = seenCursor();
@@ -266,6 +273,23 @@ document.addEventListener('DOMContentLoaded', () => {
         console.log('Session ID:', state.sessionId);
     }
 
+    window.Activity?.attach({
+        sessionId: () => state.sessionId,
+        threadEl: messagesContainer,
+        thread: runsInThread,
+        hidePanel: () => { if (state.stepsPanelVisible) setRightPanelVisible(false); },
+        openFile: (path, listed) => {
+            if (listed) window.Preview?.open(path);
+            else window.Preview?.openToolPath(path);
+        },
+        conversationTitle: sessionId => {
+            // A subagent's own session is named after its parent's.
+            const found = (state.conversationHistory || []).find(
+                c => c && c.sessionId && (sessionId === c.sessionId || sessionId.startsWith(c.sessionId + '.sub')));
+            return found ? found.title : '';
+        },
+        notify: showNotification,
+    });
     connectWebSocket();
     setupEventListeners();
     ensureThreadFollowing();
@@ -275,6 +299,20 @@ document.addEventListener('DOMContentLoaded', () => {
     setupDragAndDrop();
     setupFilesDrawerDismiss();
     setupPopupKeys();
+
+    // The file tabs in the side panel (preview.js) call back for the things
+    // this file owns: the panel, the editor and the saved conversation.
+    if (window.Preview) {
+        window.Preview.attach({
+            reveal: revealRightPanel,
+            hide: () => setRightPanelVisible(false),
+            canLeave: leavePreviewedFile,
+            isEditing: () => state.editorMode === 'edit',
+            onShow: onPreviewShown,
+            onChange: persistPreviewTabs,
+            notify: showNotification,
+        });
+    }
 
     // On refresh, the persisted ``state.sessionId`` may already have
     // attachments associated with it on the server (uploaded in a prior
@@ -347,6 +385,16 @@ function toggleTheme() {
             type: 'iai_widget_theme', theme: state.theme
         }, '*');
     }
+    // An open editor was built for the other theme: build it again around
+    // the same text.
+    if (state.editorInstance) {
+        const text = state.editorInstance.state.doc.toString();
+        const dirty = state.editorDirty;
+        destroyEditor();
+        state.editorInstance = createEditor(text, state.editorFileType);
+        state.editorDirty = dirty;
+        updateDirtyIndicator();
+    }
 }
 
 // Update theme toggle button icon (CSS handles icon switching via data-theme)
@@ -408,8 +456,8 @@ function saveConversationHistory(conversation = null, deletedId = null, latest =
 
 // The part of a saved conversation that is its thread.
 function savedThread(saved) {
-    const {title, messages, liveTurn, seen, updatedAt} = saved;
-    return {title, messages, liveTurn, seen, updatedAt};
+    const {title, customTitle, messages, liveTurn, seen, updatedAt} = saved;
+    return {title, customTitle, messages, liveTurn, seen, updatedAt};
 }
 
 // Saved conversations carry the work log of each turn. If the browser's
@@ -459,6 +507,7 @@ window.addEventListener('storage', event => {
     if (event.storageArea !== localStorage || (event.key !== 'conversationHistory'
             && !event.key?.startsWith(DELETED_SESSION_PREFIX))) return;
     loadConversationHistory();
+    if (!Object.keys(_runs).length) refreshRunsSoon(500);   // that tab may have started a task
     if (isSessionDeleted(state.sessionId)) leaveDeletedConversation();
     else if (event.key === 'conversationHistory') considerSavedCopy();
 });
@@ -541,7 +590,7 @@ function saveCurrentConversation() {
     const conversation = {
         ...existing,
         id: state.currentConversationId || existing?.id || generateConversationId(),
-        title: getConversationTitle(state.messages),
+        title: existing?.customTitle || getConversationTitle(state.messages),
         // The messages as they are now, each one copied. What happens to a
         // message later (the server's echo of it arrives, files are attached
         // to it) reaches the saved conversation with the next save and the
@@ -552,6 +601,7 @@ function saveCurrentConversation() {
         // Keep the session that owns this conversation's uploads and workspace.
         sessionId: state.sessionId,
         workspacePath: state.canvasWorkspacePath || '',
+        contextUsage: window.ContextMeter?.current() || undefined,
         // Work log of the turn that is still running, so a refresh mid-task
         // can rebuild it (the server only replays events it has not sent yet).
         liveTurn: liveTurnSnapshot() || undefined,
@@ -598,6 +648,7 @@ window.addEventListener('pagehide', persistLiveTurn);
 function loadConversation(conversationId, options = {}) {
     const conversation = state.conversationHistory.find(c => c.id === conversationId);
     if (!conversation || isSessionDeleted(conversation.sessionId)) return;
+    if (!options.adopt && !leaveConversationFiles()) return;
     
     // Bug fix #2: Save current conversation before switching to another
     if (state.messages.length > 0 && state.currentConversationId !== conversationId) {
@@ -617,6 +668,7 @@ function loadConversation(conversationId, options = {}) {
     state.seen = cursorFrom(state.sessionId, conversation.seen);
     _savedSeen = conversation.seen ? {...state.seen} : null;
     state.viewingHistory = true;
+    window.ContextMeter?.show(conversation.contextUsage);
     loadUploadedFiles();  // Load files for this session
 
     // Tell the server we are now watching this session. If the loaded
@@ -648,26 +700,33 @@ function loadConversation(conversationId, options = {}) {
 
     // Show the workspace this conversation last used (if any). Without it
     // the user has no way to discover where the agent's deliverables landed.
-    // The panel itself stays as the user left it; a dot on its button says
-    // there are files to look at.
+    // The panel itself stays as the user left it.
     const savedWsPath = conversation.workspacePath || '';
     if (options.adopt) {
-        // Same conversation: the panel, and a file being edited in it, stay.
+        // Same conversation: the panel, a file being edited in it and what
+        // was noted about the files of the turn in flight all stay.
         if (savedWsPath && savedWsPath !== state.canvasWorkspacePath) {
-            setTimeout(() => openCanvas(savedWsPath, {reveal: false}), 50);
+            setTimeout(() => openCanvas(savedWsPath, {quiet: true}), 50);
         }
     } else {
-        state.panelDismissed = false;
+        // File tabs belong to a conversation: drop the previous one's.
+        if (state.editorMode === 'edit') leaveEditMode();
+        const openFiles = conversation.preview;
         if (savedWsPath) {
             if (state.canvasWorkspacePath && state.canvasWorkspacePath !== savedWsPath) {
                 state.canvasWorkspacePath = '';
             }
             // Defer until after the messages re-render.
-            setTimeout(() => openCanvas(savedWsPath, {reveal: false}), 50);
+            setTimeout(() => openCanvas(savedWsPath, {quiet: true}), 50);
+            window.Preview?.reset();
         } else {
             closeCanvas();
-            setRightPanelVisible(false);
         }
+        // Bring back the files this conversation had open.
+        window.Preview?.restore(openFiles);
+        if (!window.Preview?.activePath()) setRightPanelVisible(false);
+        // What was noted about the files of its turn in flight, if it has one.
+        restoreTurnFiles(savedWsPath);
     }
 
     updateStepsStatus('idle', 'History');
@@ -742,6 +801,78 @@ function confirmSessionDeletion(conv) {
     });
 }
 
+// The ⋯ menu of a conversation: one menu for the whole list.
+let _historyMenuFor = null;
+let _renamingConversation = false;
+
+function openHistoryMenu(conversationId, event) {
+    event.stopPropagation();
+    const menu = document.getElementById('historyMenu');
+    _historyMenuFor = conversationId;
+    menu.showPopover();
+    const button = event.currentTarget.getBoundingClientRect();
+    const {offsetWidth: width, offsetHeight: height} = menu;
+    const below = button.bottom + 4;
+    menu.style.left = `${Math.max(8, button.right - width)}px`;
+    menu.style.top = `${below + height > innerHeight - 8 ? button.top - height - 4 : below}px`;
+}
+
+function pickHistoryMenu(action) {
+    document.getElementById('historyMenu').hidePopover();
+    if (action === 'rename') renameConversation(_historyMenuFor);
+    else deleteConversation(_historyMenuFor);
+}
+
+// Rename in place. An empty name goes back to the first message's text.
+function renameConversation(conversationId) {
+    const conv = state.conversationHistory.find(c => c.id === conversationId);
+    const item = historyList.querySelector(`.history-item[data-id="${conversationId}"]`);
+    if (!conv || !item) return;
+    const input = document.createElement('input');
+    input.className = 'history-item-input';
+    input.value = conv.title || '';
+    input.maxLength = 120;
+    input.setAttribute('aria-label', 'Conversation name');
+    input.addEventListener('click', event => event.stopPropagation());
+    let done = false;
+    const finish = save => {
+        if (done) return;
+        done = true;
+        _renamingConversation = false;
+        const name = input.value.trim();
+        if (save && name !== conv.title) setConversationTitle(conversationId, name);
+        // Only the field is replaced. The press that ended the edit may be on
+        // another conversation, whose click a new list would swallow.
+        const title = state.conversationHistory.find(c => c.id === conversationId)?.title || conv.title;
+        label.textContent = label.title = title;
+        input.replaceWith(label);
+        historyList._renderedHtml = null;
+        updateChatTitle();
+    };
+    input.addEventListener('keydown', event => {
+        event.stopPropagation();
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Enter') finish(true);
+        else if (event.key === 'Escape') finish(false);
+    });
+    input.addEventListener('blur', () => finish(true));
+    const label = item.querySelector('.history-item-title');
+    label.replaceWith(input);
+    _renamingConversation = true;
+    input.focus();
+    input.select();
+}
+
+function setConversationTitle(conversationId, name) {
+    state.conversationHistory = readConversationHistory().map(conv => {
+        if (conv.id !== conversationId) return conv;
+        const {customTitle, ...rest} = conv;
+        return name ? {...rest, customTitle: name, title: name}
+            : {...rest, title: getConversationTitle(conv.messages || [])};
+    });
+    writeConversationHistory(state.conversationHistory, conversationId);
+}
+
 async function deleteConversation(conversationId, event) {
     // Stop the click from propagating to the parent (which would load the conversation)
     if (event) {
@@ -786,10 +917,12 @@ function renderStoredMessage(msg) {
             messageBody(messageEl).textContent = msg.content || '';
         }
         if (msg.askHuman) markMessage(messageEl, 'ask');
+        if (msg.model) applyModelLabel(messageEl, {model: msg.model, effort: msg.effort});
         if (Array.isArray(msg.timeline) && msg.timeline.length && window.Transcript) {
             window.Transcript.renderStatic(messageEl, msg);
         }
     }
+    if (msg.role === 'user' && !msg.steer && !msg.steeringId && !msg.answersQuestion) window.MessageEdit?.offer(messageEl);
     if (msg.reportReference) appendReportReference(messageEl, msg.reportReference);
     if (msg.role === 'assistant' && isGeneratedProgressCard(msg.progressCard)) {
         const progressId = String(msg.progressCard.id || '');
@@ -800,6 +933,9 @@ function renderStoredMessage(msg) {
         }
     }
     if (msg.iaiWidget) renderIaiWidget(messageEl, msg);
+    if (msg.role === 'assistant' && Array.isArray(msg.files) && msg.files.length && window.Preview) {
+        messageBody(messageEl)?.after(window.Preview.chips(msg.files));
+    }
     return messageEl;
 }
 
@@ -813,11 +949,47 @@ function restoreLiveTurn(snapshot) {
     setStreamingStatusText(el, 'Reconnecting…');
 }
 
-const HISTORY_DELETE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M9 7V4h6v3"/></svg>';
+const HISTORY_MORE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></svg>';
+
+// ---- Which conversations have a task under way ----
+//
+// This page only gets the events of the conversation on screen, so the server
+// is asked about the others: when something here or in another tab may have
+// changed the answer, and every few seconds while a task runs anywhere.
+
+const RUN_LABEL = {running: 'Running', queued: 'Waiting for another conversation', question: 'Waiting for your answer'};
+const RUN_EVENTS = new Set(['subscribed', 'status', 'task_started', 'ask_human', 'ask_human_answered', 'final_result', 'aborted', 'error']);
+let _runs = {};          // session id -> a key of RUN_LABEL
+let _runsTimer = null;
+let _runsAsked = 0;
+
+function refreshRunsSoon(delay = 100) {
+    clearTimeout(_runsTimer);
+    _runsTimer = setTimeout(refreshRuns, delay);
+}
+
+async function refreshRuns() {
+    const asked = ++_runsAsked;
+    try {
+        const response = await fetch('/sessions/running');
+        const runs = response.ok ? (await response.json()).running || {} : {};
+        if (asked !== _runsAsked) return;
+        _runs = runs;
+        renderHistoryList();
+    } catch (_) { /* The server is away: keep what was known and ask again. */ }
+    if (asked === _runsAsked && !document.hidden && Object.keys(_runs).length) refreshRunsSoon(4000);
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRunsSoon(); });
+
+function runMark(conv) {
+    const label = RUN_LABEL[_runs[conv.sessionId || conv.id]];
+    return label ? `<span class="history-item-run" data-run="${_runs[conv.sessionId || conv.id]}" role="img" aria-label="${label}" title="${label}"></span>` : '';
+}
 
 // Render the history list in the sidebar
 function renderHistoryList() {
-    if (!historyList) return;
+    if (!historyList || _renamingConversation) return;
     let html;
     if (state.conversationHistory.length === 0) {
         html = '<div class="history-empty">No conversations yet</div>';
@@ -825,9 +997,10 @@ function renderHistoryList() {
         html = state.conversationHistory.map(conv => {
             const isActive = conv.id === state.currentConversationId;
             const title = escapeHtml(conv.title || 'Untitled conversation');
-            return `<div class="history-item${isActive ? ' active' : ''}" onclick="loadConversation('${conv.id}')">`
+            return `<div class="history-item${isActive ? ' active' : ''}" data-id="${conv.id}" onclick="loadConversation('${conv.id}')">`
                 + `<span class="history-item-title" title="${title}">${title}</span>`
-                + `<button class="history-item-delete" type="button" onclick="deleteConversation('${conv.id}', event)" title="Delete conversation" aria-label="Delete conversation">${HISTORY_DELETE_ICON}</button>`
+                + runMark(conv)
+                + `<button class="history-item-more" type="button" onclick="openHistoryMenu('${conv.id}', event)" title="More" aria-label="More actions for ${title}">${HISTORY_MORE_ICON}</button>`
                 + `</div>`;
         }).join('');
     }
@@ -877,73 +1050,302 @@ function setupEventListeners() {
     window.addEventListener('resize', autoResizeTextarea);
 }
 
-// Show or hide the right panel (workspace files and the file viewer).
-// Below this window width the files panel only opens when asked.
-const PANEL_AUTO_OPEN_MIN_WIDTH = 1180;
+// What each run in the thread did and which files came of it, for the
+// Activity panel.
+function runsInThread() {
+    return [...messagesContainer.querySelectorAll(':scope > .message.assistant')].map(el => {
+        const turn = window.Transcript.turnFor(el);
+        const live = el.classList.contains('streaming') && window.Preview && state.turnTreeBefore;
+        return {
+            entries: turn ? turn.entries : [],
+            files: live ? window.Preview.changedSince(state.turnTreeBefore, [...state.turnFiles.keys()])
+                : [...el.querySelectorAll(':scope > .message-files [data-open-file]')].map(chip => chip.dataset.openFile),
+        };
+    });
+}
 
+// Show or hide the right panel, which holds the open files.
 function setRightPanelVisible(visible) {
     state.stepsPanelVisible = !!visible;
     rightPanel.classList.toggle('hidden', !visible);
+    if (visible) window.Activity?.giveWay();
     if (!toggleStepsBtn) return;
     toggleStepsBtn.title = visible ? 'Hide side panel' : 'Show side panel';
     toggleStepsBtn.setAttribute('aria-pressed', String(!!visible));
-    if (visible) toggleStepsBtn.classList.remove('has-files');
 }
 
 function toggleRightPanel() {
-    const next = !state.stepsPanelVisible;
-    // Closing it by hand means: do not open it again on its own in this
-    // conversation.
-    state.panelDismissed = !next;
-    setRightPanelVisible(next);
-    if (next && state.canvasWorkspacePath) refreshCanvas();
+    setRightPanelVisible(!state.stepsPanelVisible);
 }
 
 // Legacy alias
 function toggleStepsPanel() { toggleRightPanel(); }
 
+// Opening a file is asking for the panel.
+function revealRightPanel() {
+    if (!state.stepsPanelVisible) setRightPanelVisible(true);
+}
+
+// preview.js started or stopped showing a file: keep the editor's idea of
+// "the current file" in step with the tab in front.
+function onPreviewShown(info) {
+    state.canvasViewerFile = info ? info.path : null;
+    state.canvasViewerRaw = info ? info.content : '';
+    state.editorBaseMtime = info ? info.modified : null;
+    state.editorFileType = info ? info.ext : '';
+    state.editorEditable = !!(info && info.editable);
+    const toggleBtn = document.getElementById('editorToggleBtn');
+    if (toggleBtn) toggleBtn.style.display = state.editorEditable ? '' : 'none';
+}
+
+// Asked by preview.js before another tab takes the pane.
+function leavePreviewedFile() {
+    if (state.editorMode !== 'edit') return true;
+    if (state.editorDirty && !confirm('You have unsaved changes. Discard them?')) return false;
+    leaveEditMode();
+    return true;
+}
+
+// Asked before another conversation, or a new one, takes the place of the one
+// on screen. A conversation that was deleted is left without a question:
+// there is nothing to stay on.
+function leaveConversationFiles() {
+    if (!state.messages.length || isSessionDeleted(state.sessionId)) return true;
+    return leavePreviewedFile();
+}
+
+// A reload or a closed tab would drop unsaved edits without a word, so the
+// browser asks first. The listener is there only while there is something to
+// lose: a page that always has one is never kept for back/forward.
+function warnBeforeUnload(event) {
+    event.preventDefault();
+    event.returnValue = '';
+}
+
+function syncUnloadWarning() {
+    if (state.editorDirty) window.addEventListener('beforeunload', warnBeforeUnload);
+    else window.removeEventListener('beforeunload', warnBeforeUnload);
+}
+
+// Remember which files are open with the conversation, so coming back to it
+// brings them back.
+function persistPreviewTabs(snapshot) {
+    if (!state.currentConversationId) return;
+    const conv = state.conversationHistory.find(c => c.id === state.currentConversationId);
+    if (!conv) return;
+    conv.preview = snapshot;
+    saveConversationHistory(conv);
+}
+
+// ── Files a turn produced ──
+function beginTurnFiles() {
+    state.turnFiles = new Map();
+    state.turnTreeBefore = window.Preview ? window.Preview.treeSnapshot() : null;
+    state.turnTreeRoot = state.canvasWorkspacePath || '';
+    state.turnSince = 0;
+    state.turnHeld = true;
+    pruneKeptTurnFiles();
+    keepTurnFiles();
+}
+
+// The server says when a task began: as it starts, or in the replay of what
+// the page missed. If the notes are about an earlier task, this one was sent
+// from another page: they start over, and are that page's to keep.
+function noteTurnStarted(data) {
+    const since = Number(data && data.started_at);
+    if (!(since > 0) || since === state.turnSince) return;
+    if (state.turnSince) {
+        state.turnFiles = new Map();
+        state.turnTreeBefore = null;
+        state.turnTreeRoot = '';
+        state.turnHeld = false;
+    }
+    state.turnSince = since;
+    keepTurnFiles();
+}
+
+// What the workspace held before the turn's work, brought up to a listing of
+// the folder now on show. A turn that began before the folder was known takes
+// the first listing it gets. When the panel has moved to a wider folder, what
+// turns up outside the old folder counts as having been there already. Both
+// times `listing` leaves out the files changed since the task began, when
+// that moment is known: the turn may well have made them.
+function mergedBaseline(before, oldRoot, root, listing) {
+    if (!before) return listing;
+    if (oldRoot !== root) {
+        for (const [path, stamp] of listing) {
+            const inOldFolder = !!oldRoot && path.startsWith(oldRoot + '/');
+            if (!inOldFolder && !before.has(path)) before.set(path, stamp);
+        }
+    }
+    return before;
+}
+
+// Each listing that arrives during a turn.
+function noteTurnBaseline(root) {
+    if (!state.isStreaming || !window.Preview) return;
+    const listing = window.Preview.treeSnapshot(state.turnSince);
+    if (!listing) return;
+    const known = state.turnTreeBefore ? state.turnTreeBefore.size : -1;
+    const moved = state.turnTreeRoot !== root;
+    state.turnTreeBefore = mergedBaseline(state.turnTreeBefore, state.turnTreeRoot, root, listing);
+    state.turnTreeRoot = root;
+    if (moved || state.turnTreeBefore.size !== known) keepTurnFiles();
+}
+
+// The notes on the turn in flight are kept in the browser, one entry for a
+// conversation (by its session), from the moment the task is sent until its
+// reply is in. A turn that ends while another conversation is on screen, or
+// while the page is closed, then gets the same files under its reply as one
+// that was watched. Only the newest few entries stay, and a listing too long
+// to keep is left out: such a turn's files are told by when they changed.
+const TURN_FILES_PREFIX = 'copanion.turnFiles.';
+const TURN_FILES_KEPT = 5;
+const TURN_FILES_MAX_CHARS = 150000;
+
+function keepTurnFiles() {
+    if (!state.turnHeld || !state.sessionId || !window.Preview) return;
+    const notes = {
+        at: Date.now(),
+        reported: [...state.turnFiles.keys()],
+        // Tool state and Copanion's own records never count as a turn's files.
+        before: state.turnTreeBefore
+            ? [...state.turnTreeBefore].filter(([path]) => !window.Preview.isQuiet(path)) : null,
+        root: state.turnTreeRoot,
+        since: state.turnSince,
+        // The folder on show, if it is one the server named for the task and
+        // nothing the task made has been seen in it yet.
+        announced: state.canvasRootAnnounced ? state.canvasWorkspacePath : '',
+    };
+    const key = TURN_FILES_PREFIX + state.sessionId;
+    const short = JSON.stringify({...notes, before: null});
+    const full = notes.before ? JSON.stringify(notes) : short;
+    for (const text of full.length > TURN_FILES_MAX_CHARS ? [short] : [full, short]) {
+        try {
+            localStorage.setItem(key, text);
+            return;
+        } catch (_) { /* storage is full: try without the listing */ }
+    }
+    forgetTurnFiles(state.sessionId);
+}
+
+function forgetTurnFiles(sessionId) {
+    try { localStorage.removeItem(TURN_FILES_PREFIX + sessionId); } catch (_) {}
+}
+
+// Notes of turns that never came to an end here (the server restarted, the
+// conversation was deleted) would stay for good.
+function pruneKeptTurnFiles() {
+    try {
+        const kept = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (!key || !key.startsWith(TURN_FILES_PREFIX)) continue;
+            let at = 0;
+            try { at = Number(JSON.parse(localStorage.getItem(key)).at) || 0; } catch (_) {}
+            kept.push({key, at});
+        }
+        kept.sort((a, b) => b.at - a.at).slice(TURN_FILES_KEPT - 1)
+            .forEach(entry => localStorage.removeItem(entry.key));
+    } catch (_) {}
+}
+
+// Another conversation takes the screen (or the page has just loaded): pick
+// up the notes on its turn in flight, if it has one. `folder` is the one the
+// panel showed for it last.
+function restoreTurnFiles(folder) {
+    let notes = null;
+    try { notes = JSON.parse(localStorage.getItem(TURN_FILES_PREFIX + state.sessionId)); } catch (_) {}
+    const kept = notes && typeof notes === 'object' ? notes : null;
+    const list = value => (Array.isArray(value) ? value : []);
+    state.turnFiles = new Map(list(kept && kept.reported).map(path => [String(path), true]));
+    state.turnTreeBefore = null;
+    if (kept && Array.isArray(kept.before)) {
+        state.turnTreeBefore = new Map(kept.before
+            .filter(entry => Array.isArray(entry) && entry.length === 2)
+            .map(([path, stamp]) => [String(path), String(stamp)]));
+    }
+    state.turnTreeRoot = kept ? String(kept.root || '') : '';
+    state.turnSince = kept ? Number(kept.since) || 0 : 0;
+    state.turnHeld = !!kept;
+    // The replay that follows goes by the folder on show, as the turn did
+    // when it was watched: the folder is opened now, as what it was (one the
+    // server named, with nothing made in it yet, is left for the folder the
+    // task writes to).
+    state.canvasReopened = '';
+    if (kept && folder) {
+        openCanvas(folder, {quiet: true, announced: kept.announced === folder});
+        state.canvasReopened = folder;
+    }
+}
+
+// Once the turn in flight has made a file in the folder the server named,
+// that folder is the one its work goes to.
+function settleWorkspace() {
+    if (!state.isStreaming || !state.canvasRootAnnounced || !window.Preview) return;
+    const made = state.turnFiles.size > 0
+        || (!!state.turnTreeBefore && window.Preview.changedSince(state.turnTreeBefore, []).length > 0);
+    if (!made) return;
+    state.canvasRootAnnounced = false;
+    keepTurnFiles();
+}
+
+// Offer the files a turn produced as chips under its reply: the ones Copanion
+// wrote with its file tool, plus whatever is new or different in the
+// workspace listing (files made by the commands it ran).
+async function attachTurnFiles(messageEl, record) {
+    if (!window.Preview || !messageEl || !record) return;
+    const reported = [...state.turnFiles.keys()];
+    const notes = {before: state.turnTreeBefore, root: state.turnTreeRoot, since: state.turnSince};
+    state.turnFiles = new Map();
+    state.turnTreeBefore = null;
+    state.turnSince = 0;
+    state.turnHeld = false;
+    forgetTurnFiles(state.sessionId);
+    const conversationId = state.currentConversationId;
+    if (state.canvasWorkspacePath) await refreshCanvas();
+    if (state.currentConversationId !== conversationId || !messageEl.isConnected) return;
+    // A turn that was not watched all the way may have no listing from before
+    // its work, or one of another folder than the panel shows by now.
+    const listing = window.Preview.treeSnapshot(notes.since);
+    const before = listing
+        ? mergedBaseline(notes.before, notes.root, state.canvasWorkspacePath, listing) : notes.before;
+    const files = window.Preview.changedSince(before, reported).slice(0, 24);
+    const body = messageBody(messageEl);
+    if (!files.length || !body) return;
+    record.files = files;
+    messageEl.querySelectorAll(':scope > .message-files').forEach(node => node.remove());
+    body.after(window.Preview.chips(files));
+    saveCurrentConversation();
+    scrollToBottom();
+}
+
 // ==================== Canvas Workspace Functions ====================
 
-// Point the right panel at a workspace folder. The panel opens by itself the
-// first time a conversation gets files; `reveal: false` only loads the tree.
+// Follow a workspace folder: its listing says which files a turn made and
+// which names in the thread are files. `quiet` marks a call that no file
+// Copanion wrote led to.
+// `announced` marks a folder the server named before anything was made in it.
 function openCanvas(workspacePath, options) {
-    const reveal = !options || options.reveal !== false;
+    const quiet = !!(options && options.quiet);
     const newPath = workspacePath || '';
-    // Reset collapsed-state memory when the root workspace itself changes.
-    // Collapsed paths from the old workspace would be meaningless under the
-    // new root and would otherwise leak across history-tab switches.
-    if (newPath !== state.canvasWorkspacePath) {
-        state.canvasCollapsedDirs = new Set();
-        state.canvasAutoCollapsedSeen = new Set();
-        state._lastCanvasFiles = null;
-        // Allow exactly one auto-switch to the Files tab on the FIRST
-        // refreshCanvas after this workspace was opened. After that, the
-        // user's tab choice is sticky — a write_file event must not steal
-        // focus away from the Steps panel (or the editor) on every save.
-        state._canvasAutoSwitchPending = true;
+    // loadConversation opens the conversation's folder a moment after the
+    // conversation. When restoreTurnFiles has opened it already, that call
+    // has nothing left to do, and by then the replay of the turn may have
+    // moved the panel to where the work went: it must not move it back. (A
+    // move to a folder around the one on show is the turn's own.)
+    if (state.canvasReopened && quiet && !(options && options.announced)) {
+        const around = state.canvasWorkspacePath.startsWith(newPath + '/');
+        if (newPath === state.canvasReopened) state.canvasReopened = '';
+        if (!around) return;
     }
+    state.canvasRootAnnounced = !!(options && options.announced);
     state.canvasWorkspacePath = newPath;
-    // Open the panel unless the user closed it in this conversation or the
-    // window is too narrow to hold it beside the thread; then a dot on its
-    // button (set once the tree has loaded) is enough.
-    const roomForPanel = window.innerWidth >= PANEL_AUTO_OPEN_MIN_WIDTH;
-    if (!state.stepsPanelVisible && reveal && !state.panelDismissed && roomForPanel) {
-        setRightPanelVisible(true);
-    }
-    // Update title
-    const titleEl = document.getElementById('canvasTitle');
-    if (titleEl) {
-        const short = workspacePath ? workspacePath.split('/').filter(Boolean).pop() : 'Workspace';
-        titleEl.textContent = short;
-        titleEl.title = workspacePath;
-    }
-    // Show refresh button
-    const refreshBtn = document.getElementById('refreshCanvasBtn');
-    if (refreshBtn) refreshBtn.style.display = '';
+    keepTurnFiles();
     // Persist into the active conversation record so reopening this
     // historical conversation later restores the same workspace root.
     _persistWorkspacePathToConversation(workspacePath || '');
-    // Load the file tree in the background.
+    // List the folder in the background.
     refreshCanvas();
 }
 
@@ -961,258 +1363,75 @@ function _persistWorkspacePathToConversation(wsPath) {
 }
 
 // Reset the Canvas workspace/viewer state while keeping the right panel
-// available. New Chat uses this so Files/Editor never show the previous
-// conversation's workspace.
+// available. New Chat uses this so the panel never shows the previous
+// conversation's files.
 function resetCanvasState() {
     state.canvasWorkspacePath = '';
+    state.canvasRootAnnounced = false;
     if (window.Transcript) window.Transcript.setRoot('');
     state.canvasViewerFile = null;
     state.canvasViewerRaw = '';
-    state.canvasCollapsedDirs = new Set();
-    state.canvasAutoCollapsedSeen = new Set();
-    state._lastCanvasFiles = null;
-    state._canvasAutoSwitchPending = false;
     state.editorMode = 'view';
     state.editorDirty = false;
     state.editorBaseMtime = null;
     state.editorConflict = null;
     state.editorFileType = '';
     state.editorEditable = false;
-    destroyEditor();
-    hideConflictBanner();
+    state.turnFiles = new Map();
+    state.turnTreeBefore = null;
+    state.turnSince = 0;
+    state.turnHeld = false;
+    leaveEditMode();
+    if (window.Preview) window.Preview.reset();
 }
 
-// Close the Canvas (reset workspace/viewer state, back on the Files tab)
+// Forget the workspace and close its files.
 function closeCanvas() {
     resetCanvasState();
     _persistWorkspacePathToConversation('');
-    const titleEl = document.getElementById('canvasTitle');
-    if (titleEl) {
-        titleEl.textContent = 'Workspace';
-        titleEl.title = '';
-    }
-    const refreshBtn = document.getElementById('refreshCanvasBtn');
-    if (refreshBtn) refreshBtn.style.display = 'none';
-    const tree = document.getElementById('canvasFileTree');
-    if (tree) tree.innerHTML = '';
-    const empty = document.getElementById('canvasFilesEmpty');
-    if (empty) empty.style.display = 'flex';
-    const headerEl = document.getElementById('viewerHeader');
-    if (headerEl) headerEl.style.display = 'none';
-    const nameEl = document.getElementById('viewerFilename');
-    if (nameEl) nameEl.textContent = '';
-    const contentEl = document.getElementById('viewerContent');
-    if (contentEl) {
-        contentEl.innerHTML = `
-            <div class="canvas-empty">
-                <p>No file selected</p>
-                <p class="canvas-empty-hint">Pick a file from the Files tab to preview or edit it.</p>
-            </div>
-        `;
-    }
-    const toggleBtn = document.getElementById('editorToggleBtn');
-    const saveBtn = document.getElementById('editorSaveBtn');
-    const dirtyDot = document.getElementById('editorDirtyDot');
-    if (toggleBtn) toggleBtn.style.display = 'none';
-    if (saveBtn) saveBtn.style.display = 'none';
-    if (dirtyDot) dirtyDot.style.display = 'none';
-    if (toggleStepsBtn) toggleStepsBtn.classList.remove('has-files');
-    switchCanvasTab('files');
 }
 
-// Refresh the file tree from the backend
+// List the folder again shortly, once for a burst of tool calls.
+let canvasRefreshTimer = null;
+function scheduleCanvasRefresh() {
+    if (canvasRefreshTimer || !state.canvasWorkspacePath) return;
+    canvasRefreshTimer = setTimeout(() => {
+        canvasRefreshTimer = null;
+        refreshCanvas();
+    }, 500);
+}
+
+// List the workspace folder again.
+let canvasListingAsked = 0;
+let canvasListingShown = 0;
 async function refreshCanvas() {
     const requestedWorkspacePath = state.canvasWorkspacePath;
     if (!requestedWorkspacePath) return;
-    const tree = document.getElementById('canvasFileTree');
-    const empty = document.getElementById('canvasFilesEmpty');
-    if (!tree) return;
+    const ticket = ++canvasListingAsked;
     try {
         const resp = await fetch(`/workspace/files?path=${encodeURIComponent(requestedWorkspacePath)}`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
-        if (state.canvasWorkspacePath !== requestedWorkspacePath) {
-            return;
-        }
+        if (state.canvasWorkspacePath !== requestedWorkspacePath) return;
+        // Two listings can cross on the way back: the newer one stands.
+        if (ticket < canvasListingShown) return;
+        canvasListingShown = ticket;
         // The work log shows paths inside the workspace without its prefix.
         if (window.Transcript && data.root) window.Transcript.setRoot(data.root);
-        // Cache the raw tree so toggleCanvasDir can re-render without
-        // refetching from the server on every expand/collapse click.
-        state._lastCanvasFiles = data.files || [];
-        if (data.files && data.files.length > 0) {
-            if (empty) empty.style.display = 'none';
-            tree.innerHTML = renderFileTree(data.files);
-            // Refreshes triggered by write_file / file_changed events never
-            // switch tabs: stealing focus on every save is annoying when the
-            // user is reading or editing a file in the viewer.
-            state._canvasAutoSwitchPending = false;
-            // Files exist but the panel is closed: mark its button.
-            if (toggleStepsBtn) toggleStepsBtn.classList.toggle('has-files', !state.stepsPanelVisible);
-        } else {
-            if (empty) empty.style.display = 'flex';
-            tree.innerHTML = '';
+        if (window.Preview) {
+            // The names Copanion mentions become links from this listing.
+            const changed = window.Preview.noteTree(data.files || [], requestedWorkspacePath, data.root);
+            for (const path of changed) {
+                offerServerVersion(path);
+                window.Preview.fileChanged({path});
+            }
+            window.Preview.linkify(messagesContainer);
+            noteTurnBaseline(requestedWorkspacePath);
+            settleWorkspace();
+            window.Activity?.threadChanged();
         }
     } catch (e) {
         console.error('Failed to load workspace files:', e);
-        tree.innerHTML = `<div class="canvas-empty"><p>Could not load the files</p></div>`;
-    }
-}
-
-// Render a file tree from API data
-function renderFileTree(files, depth) {
-    depth = depth || 0;
-    // Auto-collapse threshold: a directory with > AUTO_COLLAPSE_MIN
-    // immediate children is collapsed by default the first time we
-    // see it. Without this, a per_item/ dir with 189 files dumps
-    // everything into the panel and makes the workspace unscannable.
-    const AUTO_COLLAPSE_MIN = 20;
-    let html = '';
-    for (const f of files) {
-        if (f.type === 'dir') {
-            const dirPath = f.path || f.name;
-            const childCount = (f.children && f.children.length) || 0;
-            // Apply auto-collapse exactly once per dir per page-lifetime,
-            // so re-expanding manually is sticky.
-            if (childCount > AUTO_COLLAPSE_MIN
-                && !state.canvasAutoCollapsedSeen.has(dirPath)) {
-                state.canvasCollapsedDirs.add(dirPath);
-                state.canvasAutoCollapsedSeen.add(dirPath);
-            }
-            const isCollapsed = state.canvasCollapsedDirs.has(dirPath);
-            const caret = isCollapsed
-                ? '<svg class="ft-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>'
-                : '<svg class="ft-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
-            const countBadge = childCount > 0
-                ? `<span class="ft-count">${childCount}</span>`
-                : '';
-            html += `<div class="file-tree-dir-label" data-dir-path="${escapeHtml(dirPath)}" style="padding-left:${depth * 16 + 8}px" onclick="toggleCanvasDir('${escapeHtml(dirPath)}')" title="${escapeHtml(dirPath)}">
-                ${caret}
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                <span class="ft-name">${escapeHtml(f.name)}</span>
-                ${countBadge}
-            </div>`;
-            if (!isCollapsed && f.children && f.children.length > 0) {
-                html += renderFileTree(f.children, depth + 1);
-            }
-        } else {
-            const sizeStr = formatFileSize(f.size || 0);
-            const ext = f.name.split('.').pop().toLowerCase();
-            const icon = getFileTreeIcon(ext);
-            html += `<div class="file-tree-item" style="padding-left:${depth * 16 + 8}px" onclick="openFileInViewer('${escapeHtml(f.path)}')" title="${escapeHtml(f.path)}">
-                ${icon}
-                <span class="ft-name">${escapeHtml(f.name)}</span>
-                <span class="ft-size">${sizeStr}</span>
-            </div>`;
-        }
-    }
-    return html;
-}
-
-// Toggle the collapsed/expanded state of a directory in the canvas
-// file tree. Re-renders from the cached tree data so we don't refetch
-// from the server on every click.
-function toggleCanvasDir(dirPath) {
-    if (state.canvasCollapsedDirs.has(dirPath)) {
-        state.canvasCollapsedDirs.delete(dirPath);
-    } else {
-        state.canvasCollapsedDirs.add(dirPath);
-    }
-    // Re-render in place using the cached tree data if available;
-    // otherwise fall back to a fresh fetch.
-    if (state._lastCanvasFiles) {
-        const tree = document.getElementById('canvasFileTree');
-        if (tree) tree.innerHTML = renderFileTree(state._lastCanvasFiles);
-    } else {
-        refreshCanvas();
-    }
-}
-
-function getFileTreeIcon(ext) {
-    const mdExts = ['md', 'txt', 'log'];
-    const codeExts = ['py', 'js', 'ts', 'css', 'html', 'json', 'yaml', 'yml', 'sh', 'bash', 'toml', 'cfg', 'ini', 'tex', 'bib', 'r', 'xml'];
-    const imgExts = ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp'];
-    if (mdExts.includes(ext)) return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>';
-    if (codeExts.includes(ext)) return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
-    if (imgExts.includes(ext)) return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
-    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
-}
-
-// Open a file in the Editor tab (defaults to view mode)
-async function openFileInViewer(filePath) {
-    // If we have unsaved changes, confirm before navigating away
-    if (state.editorDirty) {
-        if (!confirm('You have unsaved changes. Discard them?')) return;
-    }
-    // Reset editor state
-    destroyEditor();
-    state.editorMode = 'view';
-    state.editorDirty = false;
-    state.editorConflict = null;
-    hideConflictBanner();
-
-    switchCanvasTab('viewer');
-    const headerEl = document.getElementById('viewerHeader');
-    const nameEl = document.getElementById('viewerFilename');
-    const contentEl = document.getElementById('viewerContent');
-    if (headerEl) headerEl.style.display = 'flex';
-    if (nameEl) nameEl.textContent = filePath.split('/').pop();
-    if (contentEl) contentEl.innerHTML = '<div class="canvas-empty"><p>Loading...</p></div>';
-
-    // Hide editor-specific buttons initially
-    const toggleBtn = document.getElementById('editorToggleBtn');
-    const saveBtn = document.getElementById('editorSaveBtn');
-    const dirtyDot = document.getElementById('editorDirtyDot');
-    if (toggleBtn) toggleBtn.style.display = 'none';
-    if (saveBtn) saveBtn.style.display = 'none';
-    if (dirtyDot) dirtyDot.style.display = 'none';
-
-    // Highlight active file in tree
-    document.querySelectorAll('.file-tree-item').forEach(el => el.classList.remove('active'));
-    document.querySelectorAll('.file-tree-item').forEach(el => {
-        if (el.title === filePath) el.classList.add('active');
-    });
-
-    try {
-        const resp = await fetch(`/workspace/content?path=${encodeURIComponent(filePath)}`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-        state.canvasViewerFile = data.path;
-        state.canvasViewerRaw = data.content || '';
-        state.editorBaseMtime = data.modified || null;
-        state.editorFileType = (data.extension || '').replace('.', '');
-
-        if (data.type === 'text') {
-            // Show edit button for text files (max 500KB for editing)
-            const canEdit = data.size < 512000;
-            state.editorEditable = canEdit;
-            if (toggleBtn && canEdit) toggleBtn.style.display = '';
-
-            const ext = state.editorFileType;
-            if (['md', 'txt'].includes(ext)) {
-                contentEl.innerHTML = `<div class="rendered-md message-content">${renderCanvasMarkdown(data.content)}</div>`;
-            } else {
-                contentEl.innerHTML = `<pre class="raw-code">${escapeHtml(data.content)}</pre>`;
-            }
-        } else if (data.type === 'image') {
-            state.editorEditable = false;
-            contentEl.innerHTML = `<div class="viewer-image-container">
-                <img src="${data.download_url}" alt="${escapeHtml(data.name)}" class="viewer-image" />
-            </div>`;
-        } else if (data.type === 'pdf') {
-            state.editorEditable = false;
-            contentEl.innerHTML = `<div class="viewer-pdf-container">
-                <iframe src="${data.download_url}" class="viewer-pdf" title="${escapeHtml(data.name)}"></iframe>
-            </div>`;
-        } else {
-            state.editorEditable = false;
-            contentEl.innerHTML = `<div class="canvas-empty">
-                <p>Binary file: ${escapeHtml(data.name)} (${formatFileSize(data.size)})</p>
-                <button class="canvas-action-btn" style="width:auto;padding:6px 12px;font-size:12px" onclick="window.open('${data.download_url}')">Download</button>
-            </div>`;
-        }
-    } catch (e) {
-        console.error('Failed to load file:', e);
-        if (contentEl) contentEl.innerHTML = `<div class="canvas-empty"><p>Failed to load file</p></div>`;
     }
 }
 
@@ -1223,8 +1442,8 @@ function copyViewerContent() {
         if (state.editorInstance) content = state.editorInstance.state.doc.toString();
         else { const ta = document.getElementById('editorFallback'); if (ta) content = ta.value; }
     }
-    if (!content) return;
-    navigator.clipboard.writeText(content).then(() => {
+    // An empty file is copied like any other, so that the click is answered.
+    navigator.clipboard.writeText(content || '').then(() => {
         showNotification('Copied to clipboard', 'success');
     }).catch(() => showNotification('Failed to copy', 'error'));
 }
@@ -1380,6 +1599,17 @@ function createEditor(content, ext) {
     if (!container) return null;
 
     const {EditorView, EditorState, basicSetup, keymap: cm_keymap, oneDark} = window.CM;
+    // One Dark belongs to the dark theme and gives the editor its syntax
+    // colours there; in the light theme the editor keeps CodeMirror's light
+    // colours. In both, the surfaces come from the page, so the editor sits
+    // in the panel instead of forming a differently tinted block inside it.
+    const dark = state.theme === 'dark';
+    const surfaces = EditorView.theme({
+        '&': { backgroundColor: 'var(--bg-0)', ...(dark ? {} : { color: 'var(--text-0)' }) },
+        '.cm-gutters': { backgroundColor: 'var(--bg-0)', color: 'var(--text-2)', border: 'none' },
+        '.cm-activeLine': { backgroundColor: 'var(--surface-hover)' },
+        '.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--text-1)' },
+    }, {dark});
 
     // Save keybinding (Ctrl+S / Cmd+S)
     const saveKeymap = cm_keymap.of([{
@@ -1391,7 +1621,9 @@ function createEditor(content, ext) {
         doc: content,
         extensions: [
             basicSetup,
-            oneDark,
+            // Before One Dark: of two themes, the earlier one wins.
+            surfaces,
+            ...(dark ? [oneDark] : []),
             saveKeymap,
             ...getEditorLanguage(ext),
             EditorView.updateListener.of(update => {
@@ -1402,9 +1634,11 @@ function createEditor(content, ext) {
             }),
             EditorView.theme({
                 '&': { height: '100%', fontSize: '12.5px' },
-                '.cm-scroller': { overflow: 'auto', fontFamily: "'Menlo','Monaco','Cascadia Code','Courier New',monospace" },
+                // Same type as the read-only source view, so text stays put
+                // when switching between viewing and editing.
+                '.cm-scroller': { overflow: 'auto', fontFamily: 'var(--font-mono)', lineHeight: '1.6' },
                 '.cm-content': { padding: '8px 0' },
-            }),
+            }, {dark}),
         ],
     });
 
@@ -1429,36 +1663,47 @@ async function toggleEditorMode() {
         const contentEl = document.getElementById('viewerContent');
         const editorEl = document.getElementById('editorContainer');
         let useFallback = false;
-        try {
-            if (!window.CM) {
-                if (contentEl) contentEl.innerHTML = '<div class="canvas-empty"><p>Loading editor...</p></div>';
+        if (!window.CM) {
+            const path = state.canvasViewerFile;
+            if (contentEl) contentEl.innerHTML = '<div class="canvas-empty"><p>Loading editor...</p></div>';
+            try {
                 await loadCodeMirror();
+            } catch (e) {
+                console.error('CodeMirror could not be loaded, using fallback:', e);
+                useFallback = true;
             }
-            // Switch to edit mode with CodeMirror
-            state.editorMode = 'edit';
-            if (contentEl) contentEl.style.display = 'none';
-            if (editorEl) editorEl.style.display = 'flex';
+            // Another file may be in front by now, one still loading or too
+            // large to edit: the editor would hold only a part of it.
+            if (state.canvasViewerFile !== path || !state.editorEditable || state.editorMode !== 'view') return;
+        }
+        if (!useFallback) {
+            try {
+                // Switch to edit mode with CodeMirror
+                state.editorMode = 'edit';
+                if (contentEl) contentEl.style.display = 'none';
+                if (editorEl) editorEl.style.display = 'flex';
 
-            // Create CodeMirror instance
-            state.editorInstance = createEditor(state.canvasViewerRaw, state.editorFileType);
-            if (!state.editorInstance) throw new Error('Editor creation returned null');
+                // Create CodeMirror instance
+                state.editorInstance = createEditor(state.canvasViewerRaw, state.editorFileType);
+                if (!state.editorInstance) throw new Error('Editor creation returned null');
 
-            // Update button states
-            const toggleBtn = document.getElementById('editorToggleBtn');
-            const saveBtn = document.getElementById('editorSaveBtn');
-            if (toggleBtn) {
-                toggleBtn.title = 'View rendered';
-                toggleBtn.classList.add('active');
-                // Swap icons: hide edit, show view
-                const editIcon = toggleBtn.querySelector('.icon-edit');
-                const viewIcon = toggleBtn.querySelector('.icon-view');
-                if (editIcon) editIcon.style.display = 'none';
-                if (viewIcon) viewIcon.style.display = '';
+                // Update button states
+                const toggleBtn = document.getElementById('editorToggleBtn');
+                const saveBtn = document.getElementById('editorSaveBtn');
+                if (toggleBtn) {
+                    toggleBtn.title = 'View rendered';
+                    toggleBtn.classList.add('active');
+                    // Swap icons: hide edit, show view
+                    const editIcon = toggleBtn.querySelector('.icon-edit');
+                    const viewIcon = toggleBtn.querySelector('.icon-view');
+                    if (editIcon) editIcon.style.display = 'none';
+                    if (viewIcon) viewIcon.style.display = '';
+                }
+                if (saveBtn) saveBtn.style.display = '';
+            } catch (e) {
+                console.error('CodeMirror editor failed, using fallback:', e);
+                useFallback = true;
             }
-            if (saveBtn) saveBtn.style.display = '';
-        } catch (e) {
-            console.error('CodeMirror editor failed, using fallback:', e);
-            useFallback = true;
         }
 
         if (useFallback) {
@@ -1488,45 +1733,50 @@ async function toggleEditorMode() {
             if (saveBtn) saveBtn.style.display = '';
             showNotification('Editor loaded (basic mode)', 'info');
         }
+        // The rendered/source switch belongs to the file view, not the editor.
+        document.getElementById('viewerHeader')?.classList.add('is-editing');
     } else {
         // Switch back to view mode
         if (state.editorDirty) {
             if (!confirm('You have unsaved changes. Discard them?')) return;
         }
-        state.editorMode = 'view';
-        state.editorDirty = false;
-        destroyEditor();
-
-        const contentEl = document.getElementById('viewerContent');
-        const editorEl = document.getElementById('editorContainer');
-        if (editorEl) editorEl.style.display = 'none';
-
-        // Re-render the file content (it was replaced by "Loading editor..." on entry)
-        if (contentEl) {
-            const ext = state.editorFileType;
-            if (['md', 'txt'].includes(ext)) {
-                contentEl.innerHTML = `<div class="rendered-md message-content">${renderCanvasMarkdown(state.canvasViewerRaw)}</div>`;
-            } else {
-                contentEl.innerHTML = `<pre class="raw-code">${escapeHtml(state.canvasViewerRaw)}</pre>`;
-            }
-            contentEl.style.display = '';
-        }
-
-        const toggleBtn = document.getElementById('editorToggleBtn');
-        const saveBtn = document.getElementById('editorSaveBtn');
-        const dirtyDot = document.getElementById('editorDirtyDot');
-        if (toggleBtn) {
-            toggleBtn.title = 'Edit file';
-            toggleBtn.classList.remove('active');
-            // Swap icons: show edit, hide view
-            const editIcon = toggleBtn.querySelector('.icon-edit');
-            const viewIcon = toggleBtn.querySelector('.icon-view');
-            if (editIcon) editIcon.style.display = '';
-            if (viewIcon) viewIcon.style.display = 'none';
-        }
-        if (saveBtn) saveBtn.style.display = 'none';
-        if (dirtyDot) dirtyDot.style.display = 'none';
+        leaveEditMode();
+        // The pane showed "Loading editor…" on the way in: draw the file again.
+        if (window.Preview) window.Preview.renderActive();
     }
+}
+
+// Close the editor and give the pane back to the file view. Whether unsaved
+// edits may be dropped is the caller's decision.
+function leaveEditMode() {
+    state.editorMode = 'view';
+    state.editorDirty = false;
+    state.editorConflict = null;
+    destroyEditor();
+    hideConflictBanner();
+    const contentEl = document.getElementById('viewerContent');
+    const editorEl = document.getElementById('editorContainer');
+    if (editorEl) editorEl.style.display = 'none';
+    if (contentEl) contentEl.style.display = '';
+    const toggleBtn = document.getElementById('editorToggleBtn');
+    const saveBtn = document.getElementById('editorSaveBtn');
+    const dirtyDot = document.getElementById('editorDirtyDot');
+    if (toggleBtn) {
+        toggleBtn.title = 'Edit file';
+        toggleBtn.classList.remove('active');
+        // Swap icons: show edit, hide view
+        const editIcon = toggleBtn.querySelector('.icon-edit');
+        const viewIcon = toggleBtn.querySelector('.icon-view');
+        if (editIcon) editIcon.style.display = '';
+        if (viewIcon) viewIcon.style.display = 'none';
+    }
+    if (saveBtn) {
+        saveBtn.style.display = 'none';
+        saveBtn.classList.remove('dirty');
+    }
+    if (dirtyDot) dirtyDot.style.display = 'none';
+    document.getElementById('viewerHeader')?.classList.remove('is-editing');
+    syncUnloadWarning();
 }
 
 // Update the dirty indicator dot
@@ -1535,6 +1785,7 @@ function updateDirtyIndicator() {
     const saveBtn = document.getElementById('editorSaveBtn');
     if (dot) dot.style.display = state.editorDirty ? '' : 'none';
     if (saveBtn) saveBtn.classList.toggle('dirty', state.editorDirty);
+    syncUnloadWarning();
 }
 
 // Save the editor content
@@ -1550,6 +1801,7 @@ async function editorSave() {
         if (ta) content = ta.value;
     }
     if (content === undefined) return;
+    const path = state.canvasViewerFile;
 
     const saveBtn = document.getElementById('editorSaveBtn');
     if (saveBtn) saveBtn.classList.add('saving');
@@ -1559,7 +1811,7 @@ async function editorSave() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                path: state.canvasViewerFile,
+                path: path,
                 content: content,
                 base_mtime: state.editorBaseMtime || '',
             }),
@@ -1567,7 +1819,16 @@ async function editorSave() {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
 
-        if (data.status === 'conflict') {
+        if (state.canvasViewerFile !== path) {
+            // Another file is in front by now: leave its editor alone.
+            if (data.status === 'conflict') {
+                showNotification(`Not saved: Copanion changed ${path.split('/').pop()}`, 'warning');
+            } else {
+                window.Preview?.updateContent(path, content, data.mtime);
+                showNotification('File saved', 'success');
+                scheduleCanvasRefresh();
+            }
+        } else if (data.status === 'conflict') {
             // Show conflict banner
             state.editorConflict = {
                 serverContent: data.server_content,
@@ -1580,10 +1841,10 @@ async function editorSave() {
             state.editorBaseMtime = data.mtime;
             state.editorDirty = false;
             state.canvasViewerRaw = content;
+            if (window.Preview) window.Preview.updateContent(path, content, data.mtime);
             updateDirtyIndicator();
             showNotification('File saved', 'success');
-            // Refresh file tree to show updated size/time
-            if (state.canvasWorkspacePath) setTimeout(refreshCanvas, 300);
+            scheduleCanvasRefresh();
         }
     } catch (e) {
         console.error('Save failed:', e);
@@ -1607,7 +1868,7 @@ function hideConflictBanner() {
 
 // Conflict resolution: keep the user's version (force save)
 async function editorKeepMine() {
-    if (!state.canvasViewerFile || !state.editorInstance || !state.editorConflict) return;
+    if (!state.canvasViewerFile || !state.editorConflict) return;
     // Update base_mtime to server's latest so the save won't conflict again
     state.editorBaseMtime = state.editorConflict.serverMtime;
     state.editorConflict = null;
@@ -1636,46 +1897,102 @@ function editorAcceptTheirs() {
         });
         state.editorDirty = false;
         updateDirtyIndicator();
+    } else {
+        // The plain text box that stands in when CodeMirror did not load.
+        const box = document.getElementById('editorFallback');
+        if (box) box.value = serverContent;
+        updateDirtyIndicator();
     }
     state.canvasViewerRaw = serverContent;
-    showNotification('Loaded AI version', 'success');
+    if (window.Preview) window.Preview.updateContent(state.canvasViewerFile, serverContent, state.editorBaseMtime);
+    showNotification("Loaded Copanion's version", 'success');
+}
+
+// The file being edited has changed on the server: fetch that version and let
+// the user choose. The user's own save, or a change already offered, is not news.
+function offerServerVersion(path) {
+    const editingIt = () => state.editorMode === 'edit' && state.canvasViewerFile === path;
+    if (!editingIt()) return;
+    fetch(`/workspace/content?path=${encodeURIComponent(path)}`)
+        .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+        .then(fileData => {
+            if (!editingIt() || fileData.modified === state.editorBaseMtime) return;
+            if (state.editorConflict && state.editorConflict.serverMtime === fileData.modified) return;
+            state.editorConflict = {
+                serverContent: fileData.content || '',
+                serverMtime: fileData.modified,
+            };
+            showConflictBanner();
+            showNotification('Copanion changed this file', 'warning');
+        })
+        .catch(e => console.error('Failed to fetch updated file:', e));
 }
 
 // Handle file_changed WebSocket event
 function handleFileChanged(data) {
-    // If the user is currently viewing/editing this file and it was changed by the agent
-    if (data.by === 'agent' && state.canvasViewerFile === data.path) {
-        if (state.editorMode === 'edit' && state.editorInstance) {
-            // User is editing — fetch the server version and show conflict
-            fetch(`/workspace/content?path=${encodeURIComponent(data.path)}`)
-                .then(r => r.json())
-                .then(fileData => {
-                    state.editorConflict = {
-                        serverContent: fileData.content || '',
-                        serverMtime: fileData.modified,
-                    };
-                    showConflictBanner();
-                    showNotification('File modified by AI agent', 'warning');
-                })
-                .catch(e => console.error('Failed to fetch updated file:', e));
-        } else {
-            // User is in view mode — auto-reload
-            openFileInViewer(data.path);
-        }
+    const path = String(data.path || '');
+    if (data.by === 'agent' && path) {
+        // Counted towards the files offered under this turn's reply.
+        if (data.deleted) state.turnFiles.delete(path);
+        else state.turnFiles.set(path, true);
+        keepTurnFiles();
     }
+    if (data.by === 'agent' && !data.deleted) offerServerVersion(path);
+    // An open tab reloads, or gets a dot when it is in the background.
+    if (window.Preview) window.Preview.fileChanged(data);
 
-    // Auto-refresh file tree
-    if (state.canvasWorkspacePath) {
-        setTimeout(refreshCanvas, 300);
-    }
+    // A file Copanion writes says which folder to follow.
+    const written = data.by === 'agent' && !!path && !data.deleted;
+    const adopted = written && adoptWorkspaceFor(path);
+    if (written) settleWorkspace();
+    if (!adopted) scheduleCanvasRefresh();
 }
 
-// Switch between canvas tabs
-function switchCanvasTab(tabName) {
-    document.querySelectorAll('.canvas-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
-    document.querySelectorAll('.canvas-tab-content').forEach(c => c.classList.remove('active'));
-    const target = document.getElementById('canvas' + tabName.charAt(0).toUpperCase() + tabName.slice(1) + 'Tab');
-    if (target) target.classList.add('active');
+// The server names the folder a task works in. This is how files left by the
+// commands Copanion runs get listed, which no file event announces.
+function handleWorkspaceAnnounced(data) {
+    const folder = String((data && data.path) || '').replace(/^\/+|\/+$/g, '');
+    if (!folder) return;
+    const current = state.canvasWorkspacePath;
+    // Nothing on show yet, or only an earlier task's folder in which nothing
+    // was made (a turn that just answered): this one takes its place.
+    if (!current || (state.canvasRootAnnounced && folder !== current)) {
+        openCanvas(folder, {quiet: true, announced: true});
+        return;
+    }
+    if (folder === current || folder.startsWith(current + '/')) return;
+    // A folder next to the one on show (the next task of the conversation),
+    // or one around it: widen to the folder that holds both.
+    const ancestor = commonPathPrefix(current, folder);
+    if (ancestor && ancestor !== current) openCanvas(ancestor, {quiet: true});
+}
+
+// Show the folder of a file Copanion just wrote. detectWorkspace looks at a
+// tool call before it runs, when a new file does not exist yet, so a turn
+// that only creates files would otherwise never show its folder. Same rule
+// as there: the file's folder first, then the nearest folder that holds
+// everything written so far, but never the shared root.
+function adoptWorkspaceFor(path) {
+    const folder = path.split('/').slice(0, -1).join('/');
+    if (!folder) return false;
+    const current = state.canvasWorkspacePath;
+    if (!current) {
+        openCanvas(folder);
+        return true;
+    }
+    if (folder === current || folder.startsWith(current + '/')) return false;
+    const ancestor = commonPathPrefix(current, folder);
+    if (ancestor && ancestor !== current) {
+        openCanvas(ancestor);
+        return true;
+    }
+    // Nothing in common with the folder the server named, and nothing made
+    // there yet: the work is going somewhere else, so show that instead.
+    if (!ancestor && state.canvasRootAnnounced) {
+        openCanvas(folder);
+        return true;
+    }
+    return false;
 }
 
 // Compute the longest common directory prefix of two FILE_BASE_PATH-relative
@@ -1698,6 +2015,7 @@ function commonPathPrefix(a, b) {
 
 // Auto-detect workspace from tool calls and skill activations
 async function detectWorkspace(toolName, toolInput) {
+    const sessionId = state.sessionId;
     if (!toolInput) return;
     const input = typeof toolInput === 'string' ? toolInput : JSON.stringify(toolInput);
 
@@ -1717,6 +2035,7 @@ async function detectWorkspace(toolName, toolInput) {
                 const resp = await fetch(`/workspace/resolve?path=${encodeURIComponent(wsPath)}`);
                 if (resp.ok) {
                     const result = await resp.json();
+                    if (state.sessionId !== sessionId) return;
                     if (result.accessible && result.exists && result.is_dir && result.relative
                         && result.relative !== state.canvasWorkspacePath) {
                         openCanvas(result.relative);
@@ -1778,6 +2097,7 @@ async function detectWorkspace(toolName, toolInput) {
                 const resp = await fetch(`/workspace/resolve?path=${encodeURIComponent(filePath)}`);
                 if (resp.ok) {
                     const result = await resp.json();
+                    if (state.sessionId !== sessionId) return;
                     if (!(result.accessible && result.exists && result.relative)) return;
                     // Parent directory of the file (or the dir itself for mkdir).
                     const parentRel = result.is_dir
@@ -1816,12 +2136,6 @@ async function detectWorkspace(toolName, toolInput) {
     if (toolName === 'write_file' && state.canvasWorkspacePath) {
         setTimeout(refreshCanvas, 500);
     }
-}
-
-// Render markdown for the file viewer
-function renderCanvasMarkdown(content) {
-    if (!content) return '';
-    return formatContent(content);
 }
 
 // Handle action button click. During an active task, empty input means
@@ -2051,6 +2365,7 @@ function connectWebSocket() {
         startWsHeartbeat();
         checkServerStatus();
         hideDisconnectedBanner();
+        if (window.ModelPicker) window.ModelPicker.refresh();
         // Re-attach to any in-flight task for this browser session. The
         // server replies with `{type:"subscribed", active, replay_count}`
         // and (if active) replays buffered events with `replayed:true`.
@@ -2076,6 +2391,7 @@ function connectWebSocket() {
             return;
         }
         console.log('WebSocket disconnected');
+        window.MessageEdit?.release();
         if (state.wsPingInterval) { clearInterval(state.wsPingInterval); state.wsPingInterval = null; }
         statusDot.classList.remove('connected');
         statusDot.classList.add('disconnected');
@@ -2388,15 +2704,20 @@ function handleWebSocketMessage(data) {
     // subscription right after the user switches conversation tabs, and
     // (2) any other accidental cross-session leakage. Events without a
     // session_id (status, ack, file_changed, etc.) pass through.
+    // The reply to a subscription is no exception: one for the conversation
+    // left a moment ago would put that one's plan and state on this one.
     if (data && data.session_id && state.sessionId
-            && data.session_id !== state.sessionId
-            && data.type !== 'subscribed') {
+            && data.session_id !== state.sessionId) {
         console.log(
             `Dropping event for session ${data.session_id} ` +
             `(active session is ${state.sessionId})`
         );
         return;
     }
+
+    if (RUN_EVENTS.has(data.type)) refreshRunsSoon();
+    window.Activity?.onEvent(data);
+    window.ContextMeter?.onEvent(data);
 
     // Note the highest seq applied to this thread so a future re-subscribe
     // (tab switch, refresh) tells the server not to replay events it already
@@ -2431,7 +2752,6 @@ function handleWebSocketMessage(data) {
             state.currentPlan = null;
             state.currentTurnStep = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
 
             // Action-button state ALWAYS follows the server's `active`
             // flag, regardless of replay count. Otherwise: switch back
@@ -2450,6 +2770,11 @@ function handleWebSocketMessage(data) {
                 state.waitingForHumanInput = false;
                 setActionButtonStop();
                 updateStepsStatus('running', 'Running');
+                // The start of the task is not sent again to a page that has
+                // seen it, and the page forgets it with the conversation.
+                if (!state.turnStartedAt && data.started_at) {
+                    state.turnStartedAt = Math.min(Number(data.started_at) * 1000, Date.now());
+                }
             } else {
                 const hadRunningStatus = !!stepsStatus.querySelector('.status-running');
                 const currentStatusText = (stepsStatus.textContent || '').trim();
@@ -2471,12 +2796,10 @@ function handleWebSocketMessage(data) {
 
             if (active) {
                 state.currentPlan = snapshot.plan || null;
-                state.subagentProgressTruncated = !!snapshot.subagents_truncated;
                 for (const child of (snapshot.subagents || [])) {
                     updateSubagentProgress(child, false);
                 }
-                const activeChildren = [...state.subagentProgress.values()]
-                    .filter(item => item.status === 'running').length;
+                const activeChildren = state.subagentProgress.size;
                 updateConversationStatus(turnStatus(
                     activeChildren > 0
                         ? `${activeChildren} subagent${activeChildren === 1 ? '' : 's'} active`
@@ -2493,6 +2816,7 @@ function handleWebSocketMessage(data) {
         }
 
         case 'task_started': {
+            noteTurnStarted(data);
             // Server-side echo of the user's prompt, replayed on reconnect.
             // Lets a refreshed / new-device client rebuild the user bubble
             // when the original task was issued before the page loaded.
@@ -2501,13 +2825,21 @@ function handleWebSocketMessage(data) {
             // trip — the common case).
             // The elapsed-time label counts from the browser's own send time
             // when it has one; a replayed start can only use the server's.
+            if (data.model) {
+                state.turnModel = {model: String(data.model), effort: String(data.reasoning_effort || '')};
+            }
             if (data.started_at && (data.replayed || !state.turnStartedAt)) {
                 const startedMs = Number(data.started_at) * 1000;
                 if (Number.isFinite(startedMs)) state.turnStartedAt = Math.min(startedMs, Date.now());
             }
             const taskText = data.task || '';
             if (!taskText) break;
-            if (!claimOwnMessage(taskText, 'task', data.seq)) {
+            // An edited message replaces the one it was made from, and all
+            // that followed. A replay may find that already done.
+            const known = !data.rewound ? claimOwnMessage(taskText, 'task', data.seq, data.turn_id)
+                : data.replayed && state.messages.some(m => m.echoed === data.seq && m.content === taskText);
+            if (!known) {
+                if (data.rewound) window.MessageEdit?.cut(data.rewound);
                 // Remove the welcome card if still showing.
                 const welcome = messagesContainer.querySelector('.welcome-message');
                 if (welcome) welcome.remove();
@@ -2515,10 +2847,12 @@ function handleWebSocketMessage(data) {
                     ? new Date(data.started_at * 1000).toISOString()
                     : new Date().toISOString();
                 const msgEl = createMessageElement('user', taskText, false, ts);
+                window.MessageEdit?.offer(msgEl);
                 messagesContainer.appendChild(msgEl);
                 state.messages.push({
                     role: 'user', content: taskText, timestamp: ts,
                     ...(typeof data.seq === 'number' ? {echoed: data.seq} : {}),
+                    ...(data.turn_id ? {turnId: data.turn_id} : {}),
                 });
                 // Persist the reconstructed conversation so it shows in the
                 // history list even if the user never receives final_result.
@@ -2578,10 +2912,9 @@ function handleWebSocketMessage(data) {
                     console.warn('Canvas: failed to parse open_canvas result', e);
                 }
             }
-            // Canvas: refresh file tree on write_file
-            if (data.tool_name === 'write_file' && state.canvasWorkspacePath) {
-                setTimeout(refreshCanvas, 500);
-            }
+            // Canvas: list the folder again. Any tool can leave files behind
+            // (a command most of all), so this is not only for write_file.
+            scheduleCanvasRefresh();
             scheduleLiveTurnSave();
             break;
         }
@@ -2602,8 +2935,7 @@ function handleWebSocketMessage(data) {
 
         case 'subagent_progress': {
             updateSubagentProgress(data);
-            const activeChildren = [...state.subagentProgress.values()]
-                .filter(item => item.status === 'running').length;
+            const activeChildren = state.subagentProgress.size;
             updateConversationStatus(turnStatus(
                 activeChildren > 0
                     ? `${activeChildren} subagent${activeChildren === 1 ? '' : 's'} active`
@@ -2654,12 +2986,11 @@ function handleWebSocketMessage(data) {
 
         case 'final_result':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.content, data.steps, data.tool_calls);
+            finishAssistantMessage(data.content, data.steps, data.tool_calls, {used: turnModelFrom(data), ...turnTimesFrom(data)});
             updateStepsStatus('idle', 'Completed');
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             state.waitingForHumanInput = false;
             messageInput.placeholder = PLACEHOLDER.idle;
             setActionButtonSend();
@@ -2667,12 +2998,11 @@ function handleWebSocketMessage(data) {
             
         case 'aborted':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped'});
+            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped', used: turnModelFrom(data), ...turnTimesFrom(data)});
             updateStepsStatus('idle', 'Stopped');
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             state.waitingForHumanInput = false;
             messageInput.placeholder = PLACEHOLDER.idle;
             setActionButtonSend();
@@ -2713,6 +3043,10 @@ function handleWebSocketMessage(data) {
             break;
         }
 
+        case 'rewind_refused':
+            window.MessageEdit?.release(data.message);
+            break;
+
         case 'steer_applied':
             // The running task has now read the guidance.
             if (state.isStreaming) liveTurn().addStatus('Picked up your guidance.');
@@ -2752,12 +3086,15 @@ function handleWebSocketMessage(data) {
 
         case 'error':
             console.log('Received error event:', data.message);
+            window.MessageEdit?.release();
             showError(data.message);
+            if (window.ModelPicker && /^(Unknown model|Invalid (model|reasoning_effort))/.test(String(data.message || ''))) {
+                window.ModelPicker.refresh({force: true});
+            }
             updateStepsStatus('idle', 'Error');
             state.currentTurnStep = null;
             state.currentPlan = null;
             state.subagentProgress.clear();
-            state.subagentProgressTruncated = false;
             setActionButtonSend();
             break;
 
@@ -2765,10 +3102,18 @@ function handleWebSocketMessage(data) {
             handleFileChanged(data);
             break;
 
+        case 'workspace':
+            handleWorkspaceAnnounced(data);
+            break;
+
         case 'plan_update':
             // Live task plan (CLI-style). Render it in the on-going turn area.
             state.currentPlan = data.plan || null;
             renderInlinePlan();
+            break;
+
+        case 'context_usage':
+            // Shown by context_meter.js.
             break;
 
         default:
@@ -3141,34 +3486,28 @@ function buildPlanHtml(plan) {
             + `<span class="plan-icon">${icon}</span>`
             + `<span class="plan-desc">${desc}</span></div>`;
     }).join('');
-    const children = [...state.subagentProgress.values()].slice(-5);
-    const hiddenChildren = Math.max(0, state.subagentProgress.size - children.length);
-    const activeChildren = [...state.subagentProgress.values()]
-        .filter(child => child.status === 'running').length;
+    // Only the subagents still at work; the Activity panel keeps the others.
+    const active = [...state.subagentProgress.values()];
+    const children = active.slice(-5);
+    const more = active.length - children.length;
     const childRows = children.map(child => {
-        const status = ['running', 'completed', 'failed', 'stopped'].includes(child.status)
-            ? child.status : 'running';
-        const icon = status === 'completed' ? '✓' : (status === 'failed' ? '!' : (status === 'stopped' ? '–' : '●'));
-        let detail = escapeHtml(String(child.phase || 'working'));
+        let detail = escapeHtml(child.phase);
         if (child.activity && child.activity !== child.phase) {
-            detail += `, <span class="subagent-activity">${escapeHtml(String(child.activity))}</span>`;
+            detail += `, <span class="subagent-activity">${escapeHtml(child.activity)}</span>`;
         }
-        if (Number.isInteger(child.completed) && Number.isInteger(child.total) && child.total > 0) {
+        if (child.completed !== null && child.total > 0) {
             detail += `, <span class="subagent-count">${child.completed}/${child.total}</span>`;
         }
-        return `<div class="turn-subagent subagent-${escapeHtml(status)}">`
-            + `<span class="turn-subagent-icon">${icon}</span>`
-            + `<span class="turn-subagent-label">${escapeHtml(String(child.label || child.childId))}</span>`
+        return `<div class="turn-subagent">`
+            + `<span class="turn-subagent-icon">●</span>`
+            + `<span class="turn-subagent-label">${escapeHtml(child.label)}</span>`
             + `<span class="turn-subagent-detail">${detail}</span></div>`;
     }).join('');
-    const truncationNote = state.subagentProgressTruncated
-        ? `<div class="turn-subagent-more">additional subagents omitted</div>`
-        : '';
     const childBlock = children.length
         ? `<div class="turn-subagents"><div class="turn-subagents-head">`
-            + `<span>Delegated work</span><span>${activeChildren} active</span></div>`
-            + (hiddenChildren ? `<div class="turn-subagent-more">${hiddenChildren} more subagent${hiddenChildren === 1 ? '' : 's'}</div>` : '')
-            + truncationNote + childRows + `</div>`
+            + `<span>Delegated work</span><span>${active.length} active</span></div>`
+            + (more ? `<div class="turn-subagent-more">${more} more subagent${more === 1 ? '' : 's'}</div>` : '')
+            + childRows + `</div>`
         : '';
     const planBlock = steps.length
         ? `<div class="turn-plan-head">`
@@ -3179,31 +3518,19 @@ function buildPlanHtml(plan) {
     return `${planBlock}${childBlock}`;
 }
 
+// Keeps the subagents that are running; one that has ended leaves the list.
 function updateSubagentProgress(data, render = true) {
     const childId = String(data.child_id || data.label || 'subagent');
-    const record = {
-        childId,
-        label: String(data.label || childId).slice(0, 80),
-        phase: String(data.phase || 'working').slice(0, 120),
-        activity: String(data.activity || '').slice(0, 120),
-        status: ['running', 'completed', 'failed', 'stopped'].includes(data.status)
-            ? data.status : 'running',
-        completed: Number.isInteger(data.completed) ? data.completed : null,
-        total: Number.isInteger(data.total) ? data.total : null,
-    };
-    state.subagentProgress.delete(childId);
-    state.subagentProgress.set(childId, record);
-    while (state.subagentProgress.size > 32) {
-        const terminal = [...state.subagentProgress.entries()]
-            .find(([, value]) => value.status !== 'running');
-        if (!terminal) break;
-        state.subagentProgress.delete(terminal[0]);
-        state.subagentProgressTruncated = true;
-    }
-    while (state.subagentProgress.size > 32) {
-        const oldest = state.subagentProgress.keys().next().value;
-        state.subagentProgress.delete(oldest);
-        state.subagentProgressTruncated = true;
+    if (['completed', 'failed', 'stopped'].includes(data.status)) {
+        state.subagentProgress.delete(childId);
+    } else {
+        state.subagentProgress.set(childId, {
+            label: String(data.label || childId).slice(0, 80),
+            phase: String(data.phase || 'working').slice(0, 120),
+            activity: String(data.activity || '').slice(0, 120),
+            completed: Number.isInteger(data.completed) ? data.completed : null,
+            total: Number.isInteger(data.total) ? data.total : null,
+        });
     }
     if (render) renderInlinePlan();
 }
@@ -3295,6 +3622,39 @@ function createMessageElement(role, content, isStreaming = false, timestamp = nu
     }
     
     return messageDiv;
+}
+
+// Model, reasoning effort and context limits picked in the composer. Empty
+// when the user has not picked any: the server then uses its defaults.
+function modelSelection() {
+    return {
+        ...window.ModelPicker?.payload(),
+        ...window.ContextMeter?.payload(window.ModelPicker?.current()),
+    };
+}
+
+// Name the model that wrote a reply, next to its time.
+function applyModelLabel(messageEl, used) {
+    const meta = messageEl?.querySelector(':scope > .message-meta');
+    const info = used && window.ModelPicker ? window.ModelPicker.describe(used.model, used.effort) : null;
+    if (!meta || !info) return;
+    let label = meta.querySelector('.message-model');
+    if (!label) {
+        label = document.createElement('span');
+        label.className = 'message-model';
+        meta.appendChild(label);
+    }
+    const name = document.createElement('span');
+    name.className = 'message-model-name';
+    name.textContent = info.model;
+    name.title = info.model;    // a long id is cut short on the page
+    label.replaceChildren(name);
+    if (info.effort) {
+        const effort = document.createElement('span');
+        effort.className = 'message-model-effort';
+        effort.textContent = info.effort;
+        label.appendChild(effort);
+    }
 }
 
 // Label a reply that is not an ordinary answer: an error, or a question the
@@ -3469,6 +3829,14 @@ function popupStops(popup) {
 }
 
 function setupPopupKeys() {
+    // Save works wherever the focus is while a file is being edited; the
+    // editor itself handles the key first.
+    document.addEventListener('keydown', (e) => {
+        if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 's') return;
+        if (e.defaultPrevented || state.editorMode !== 'edit') return;
+        e.preventDefault();
+        editorSave();
+    });
     document.addEventListener('keydown', (e) => {
         if (e.defaultPrevented) return;
         if (e.key === 'Escape') {
@@ -3503,12 +3871,29 @@ function truncateOutput(output, maxLength) {
     return output.substring(0, maxLength) + '\n... (truncated)';
 }
 
+// What a turn ran on. The event that ends the turn says; the start of the
+// turn said so too, but a page reloaded during the turn, or showing another
+// conversation when it started, was not there for that.
+function turnModelFrom(data) {
+    if (data && data.model) {
+        return {model: String(data.model), effort: String(data.reasoning_effort || '')};
+    }
+    return state.turnModel;
+}
+
+// When a turn that ended while the page was elsewhere began and ended. One
+// that was watched to its end goes by the page's own clock.
+function turnTimesFrom(data) {
+    const startedAt = Number(data.started_at) * 1000, endedAt = Number(data.finished_at) * 1000;
+    return data.replayed && startedAt > 0 && endedAt >= startedAt ? {startedAt, endedAt} : {};
+}
+
 // Finish the running turn: fold its work log and show the answer under it.
 function finishAssistantMessage(content, steps, toolCalls, options = {}) {
     // Calls carried over from a split that have no bubble yet end with the turn.
     if (state.carriedCalls && state.carriedCalls.length) liveTurn();
     let assistantMsg = document.querySelector('.message.assistant.streaming');
-    const deliveredAt = new Date().toISOString();
+    const deliveredAt = new Date(options.endedAt || Date.now()).toISOString();
     const outcome = options.outcome || 'worked';
     let saved = null;
 
@@ -3533,27 +3918,33 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
         if (turn) {
             // The last thing the model wrote is usually the answer itself.
             turn.settleAgainst(content, isSameAsAnswer);
-            if (turn.hasEntries()) saved = turn.finish({outcome});
+            if (turn.hasEntries()) saved = turn.finish({outcome, startedAt: options.startedAt, endedAt: options.endedAt});
             else turn.discard();
         }
         // The streaming bubble was created when the agent started working.
         // Once the reply is delivered, show the delivery time in chat history.
         settleMessageElement(assistantMsg, content, deliveredAt);
     }
+    const used = options.used || state.turnModel;
+    applyModelLabel(assistantMsg, used);
     
     // Add message to state
     state.messages.push({
         role: 'assistant',
         content: content,
         timestamp: deliveredAt,
+        ...(used ? {model: used.model, effort: used.effort} : {}),
         ...(saved || {})
     });
+    state.turnModel = null;
     state.turnStartedAt = null;
     state.lastStatus = '';
     state.resumeLiveTurn = false;
     
     // Save conversation to history after each assistant response
     saveCurrentConversation();
+    // Offer the files this turn produced under the reply.
+    attachTurnFiles(assistantMsg, state.messages[state.messages.length - 1]);
     
     state.isStreaming = false;
     messageInput.focus();
@@ -3565,10 +3956,11 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
 // it and report that nothing needs drawing. Anywhere else (another tab,
 // another device, this tab after it took over a copy without the message)
 // there is no such message and the caller draws it.
-function claimOwnMessage(text, kind, seq) {
+function claimOwnMessage(text, kind, seq, turnId) {
     const settle = message => {
         delete message.awaitingEcho;
         if (typeof seq === 'number') message.echoed = seq;
+        if (turnId) message.turnId = turnId;
         return true;
     };
     const users = state.messages.filter(m => m && m.role === 'user');
@@ -3605,7 +3997,7 @@ function showSteerMessage(content, {timestamp = null, echoed, awaitingEcho} = {}
     splitLiveTurnForInsert();
     messagesContainer.appendChild(createMessageElement('user', content, false, at));
     state.messages.push({
-        role: 'user', content, timestamp: at,
+        role: 'user', content, timestamp: at, steer: true,
         ...(awaitingEcho ? {awaitingEcho} : {}),
         ...(typeof echoed === 'number' ? {echoed} : {}),
     });
@@ -4236,6 +4628,8 @@ function buildProgressWidgetDocument(widgetId, generated, display, actions, stee
         window.dismissWidget = function(note) {
             parent.postMessage({type:'iai_widget_return', widgetId:${widgetIdJson}, action:'dismiss', values:{}, freeform_note:String(note || '')}, '*');
         };
+        // A pinch over this frame must not zoom the whole app (see zoom.js).
+        window.addEventListener('wheel', event => { if (event.ctrlKey) event.preventDefault(); }, {passive: false});
         window.progressActionsEnabled = true;
         window.openProgressEvidence = function(path) {
             parent.postMessage({type:'iai_progress_evidence', widgetId:${widgetIdJson}, path:String(path || '')}, '*');
@@ -4663,6 +5057,7 @@ function showError(errorMessage) {
         role: 'assistant', content: text, timestamp: deliveredAt, error: true,
         ...(saved || {})
     });
+    state.turnModel = null;
     state.turnStartedAt = null;
     state.resumeLiveTurn = false;
     saveCurrentConversation();
@@ -4747,10 +5142,11 @@ async function sendMessage() {
     state.currentPlan = null;
     state.currentTurnStep = null;
     state.subagentProgress.clear();
-    state.subagentProgressTruncated = false;
+    beginTurnFiles();
     
     // Add user message
     const userMessage = createMessageElement('user', content);
+    window.MessageEdit?.offer(userMessage);
     messagesContainer.appendChild(userMessage);
     
     state.messages.push({
@@ -4790,7 +5186,8 @@ async function sendMessage() {
         console.log('Sending message with session ID:', state.sessionId);
         state.ws.send(JSON.stringify({ 
             task: content,
-            session_id: state.sessionId  // Include session ID for file access
+            session_id: state.sessionId,  // Include session ID for file access
+            ...modelSelection()
         }));
     } else {
         // WebSocket not open. The HTTP /run endpoint blocks without
@@ -4798,6 +5195,7 @@ async function sendMessage() {
         // via HTTP..." stuck-panel symptom users complain about. Push
         // hard on reconnecting before we resort to it.
         updateConversationStatus('Reconnecting…');
+        const sessionId = state.sessionId;
         let reconnected = false;
         for (let attempt = 1; attempt <= 6 && !reconnected; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 1000));
@@ -4811,6 +5209,12 @@ async function sendMessage() {
                 connectWebSocket();
             }
         }
+        if (state.sessionId !== sessionId) {
+            // The user moved on to another conversation, which must not get
+            // this message.
+            showNotification('Your last message was not sent. Open its conversation to send it again.', 'warning');
+            return;
+        }
         if (reconnected) {
             console.log('WebSocket reconnected, sending via WS');
             // The subscribe sent on reconnect reported "nothing running".
@@ -4819,7 +5223,8 @@ async function sendMessage() {
             updateConversationStatus('Starting…');
             state.ws.send(JSON.stringify({
                 task: content,
-                session_id: state.sessionId
+                session_id: state.sessionId,
+                ...modelSelection()
             }));
         } else {
             // True fallback to non-streaming HTTP. Warn the user explicitly
@@ -4915,7 +5320,7 @@ async function sendMessageHTTP(content) {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ task: content })
+            body: JSON.stringify({ task: content, ...modelSelection() })
         });
         
         const data = await response.json();
@@ -4936,12 +5341,12 @@ async function sendMessageHTTP(content) {
 // Reset the per-task indicators before a new task starts.
 function clearStepsPanel() {
     state.subagentProgress.clear();
-    state.subagentProgressTruncated = false;
     updateStepsStatus('idle', 'Ready');
 }
 
 // Clear conversation
 function clearConversation() {
+    if (!leaveConversationFiles()) return;
     // Save current conversation to history before clearing (if it has messages)
     if (state.messages.length > 0) {
         saveCurrentConversation();
@@ -4963,6 +5368,7 @@ function clearConversation() {
     state.sessionId = generateSessionId();
     rememberSessionId(state.sessionId);
     console.log('New conversation session ID:', state.sessionId);
+    window.ContextMeter?.show(null);
     // Detach from any previous session subscription on the server so its
     // in-flight events stop streaming into this fresh conversation.
     sendSubscribe();
@@ -4971,11 +5377,8 @@ function clearConversation() {
     state.uploadedFiles = [];
     renderUploadedFiles();
 
-    // Reset the files panel so the new chat doesn't show the previous
-    // conversation's workspace tree, and close it: a new conversation has
-    // no files yet.
+    // Close the previous conversation's files: a new one has none yet.
     closeCanvas();
-    state.panelDismissed = false;
     setRightPanelVisible(false);
 
     messagesContainer.innerHTML = `

@@ -19,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import copanion.api.server as server
-from tests.test_ask_human_session import receive_json, receive_until, subscribe
+from tests.test_ask_human_session import receive_json, receive_type, receive_until, subscribe
 
 SESSION = "shared-test"
 
@@ -106,3 +106,43 @@ def test_watcher_sees_a_task_started_from_another_socket(shared_app):
         assert not any(event.get("replayed") for event in watched)
         nothing_more(first)
         nothing_more(second)
+
+
+def test_two_sockets_sending_while_a_run_is_being_stopped_leave_one_run(shared_app, monkeypatch):
+    agent = shared_app.agent
+    running, most = set(), []
+    plain_run = agent.run_stream
+
+    async def slow_to_stop(task, **kwargs):
+        running.add(task)
+        most.append(len(running))
+        try:
+            async for event in plain_run(task, **kwargs):
+                if event["type"] == "aborted":
+                    await asyncio.sleep(0.3)
+                yield event
+        finally:
+            running.discard(task)
+
+    monkeypatch.setattr(agent, "run_stream", slow_to_stop)
+    client = shared_app.client
+    with client.websocket_connect("/ws") as first, client.websocket_connect("/ws") as second:
+        subscribe(second, SESSION)
+        first.send_json({"task": "long one", "session_id": SESSION})
+        receive_type(first, "thinking")
+
+        # Both arrive while the first run is still winding down.
+        first.send_json({"task": "long two", "session_id": SESSION})
+        second.send_json({"task": "long three", "session_id": SESSION})
+        deadline = time.monotonic() + 4
+        while len(agent.tasks) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert sorted(agent.tasks) == ["long one", "long three", "long two"]
+        time.sleep(0.1)
+        # Never two at once, and Stop reaches the one that is left.
+        assert max(most) == 1 and running == {agent.tasks[-1]}
+        second.send_json({"type": "abort"})
+        deadline = time.monotonic() + 4
+        while running and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not running

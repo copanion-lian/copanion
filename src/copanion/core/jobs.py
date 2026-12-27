@@ -906,7 +906,7 @@ def _job_targets(
 _SUBSESSION_SEPARATOR = ".sub"
 
 
-def _session_is_descendant(candidate: str, ancestor: str) -> bool:
+def session_is_descendant(candidate: str, ancestor: str) -> bool:
     """True if ``candidate`` is ``ancestor`` or a subagent descendant of it.
 
     Legacy subagent session ids used ``<parent>.sub<token>``; deeper spawns
@@ -922,7 +922,7 @@ def _session_is_descendant(candidate: str, ancestor: str) -> bool:
     return candidate.startswith(ancestor + _SUBSESSION_SEPARATOR)
 
 
-def _enumerate_session_ids(file_base_path: str | Path) -> list[str]:
+def enumerate_session_ids(file_base_path: str | Path) -> list[str]:
     """Return all session ids that have a job index on disk."""
     root = Path(file_base_path) / "agent-jobs"
     if not root.is_dir():
@@ -1058,10 +1058,10 @@ def reap_session_bg_jobs(
     except Exception:
         base = Path("/tmp")
 
-    candidates = _enumerate_session_ids(base) or [session_id]
+    candidates = enumerate_session_ids(base) or [session_id]
     if include_subagent_sessions:
         target_sessions = [
-            s for s in candidates if _session_is_descendant(s, session_id)
+            s for s in candidates if session_is_descendant(s, session_id)
         ]
     else:
         target_sessions = [s for s in candidates if s == session_id]

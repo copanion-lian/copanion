@@ -36,6 +36,55 @@
         const limit = max || 160;
         return value.length > limit ? value.slice(0, limit - 1) + '…' : value;
     }
+    // Some skills have the model write JSON between two calls, as input for
+    // its own next step. That is not something to read in the conversation, so
+    // it is listed with the calls. Not a real tool; no tool has this name.
+    const HANDOFF = '(handoff)';
+    const JSON_START = /(^|\n)[ \t]*(?:```[\w-]*[ \t]*\n\s*)?(?=\{\s*"[^"\n]+"\s*:|\[\s*[{["])/g;
+    const INLINE_JSON_MAX = 160;
+
+    // Where the JSON that starts at `from` ends: the end of the text when it
+    // is cut off, as in a saved note.
+    function jsonEnd(text, from) {
+        let depth = 0;
+        let quoted = false;
+        for (let i = from; i < text.length; i++) {
+            const char = text[i];
+            if (quoted) {
+                if (char === '\\') i += 1;
+                else if (char === '"') quoted = false;
+            } else if (char === '"') quoted = true;
+            else if (char === '{' || char === '[') depth += 1;
+            else if (char === '}' || char === ']') { depth -= 1; if (!depth) return i + 1; }
+        }
+        return text.length;
+    }
+
+    // A note in parts, in order: {text} to read and {data} to fold away.
+    // A short JSON example stays with the words around it.
+    function noteParts(text) {
+        const parts = [];
+        let done = 0;
+        const addText = value => { if (value.trim()) parts.push({text: value.trim()}); };
+        JSON_START.lastIndex = 0;
+        for (let match; (match = JSON_START.exec(text));) {
+            const from = match.index + match[0].length;
+            let end = jsonEnd(text, from);
+            const data = text.slice(from, end);
+            if (match[0].includes('```')) {
+                const fence = /^\s*```/.exec(text.slice(end));
+                if (fence) end += fence[0].length;
+            }
+            JSON_START.lastIndex = Math.max(end, from + 1);
+            const alone = !(text.slice(0, match.index) + text.slice(end)).trim();
+            if (data.length <= INLINE_JSON_MAX && !alone) continue;
+            addText(text.slice(done, match.index));
+            parts.push({data});
+            done = end;
+        }
+        addText(text.slice(done));
+        return parts;
+    }
     function capitalize(text) {
         return text ? text.charAt(0).toUpperCase() + text.slice(1) : text;
     }
@@ -173,6 +222,7 @@
         response_to_human: ['message', 'Sent you an update', 'Sending you an update', none],
         publish_progress_card: ['message', 'Published a progress report', 'Publishing a progress report', none],
         report_progress: ['message', 'Reported progress', 'Reporting progress', none],
+        [HANDOFF]: ['handoff', 'Prepared', 'Preparing', () => 'data for the next step'],
         render_html_widget: ['message', 'Showed a form', 'Showing a form', i => first(i, ['title'])],
         remember_about_user: ['memory', 'Saved a note about you', 'Saving a note', none],
         save_user_preference: ['memory', 'Saved a preference', 'Saving a preference', i => first(i, ['key', 'name'])],
@@ -183,7 +233,7 @@
         lookup_workspaces: ['workspace', 'Looked up workspaces', 'Looking up workspaces', none],
         list_workspaces: ['workspace', 'Listed workspaces', 'Listing workspaces', none],
         grant_write_access: ['workspace', 'Asked for write access to', 'Asking for write access', i => shortPath(path(i))],
-        open_canvas: ['workspace', 'Opened the files panel', 'Opening the files panel', none],
+        open_canvas: ['workspace', 'Opened the workspace', 'Opening the workspace', none],
         register_artifact: ['artifact', 'Registered an artifact', 'Registering an artifact', i => shortPath(first(i, ['path', 'name']))],
         list_artifacts: ['artifact', 'Listed artifacts', 'Listing artifacts', none],
         analyze_artifact: ['artifact', 'Analyzed an artifact', 'Analyzing an artifact', i => shortPath(first(i, ['path', 'name']))],
@@ -211,9 +261,12 @@
         memory: ['updated its memory', () => 'updated its memory', 'updating its memory'],
         workspace: ['set up the workspace', () => 'set up the workspace', 'setting up the workspace'],
         artifact: ['checked the artifacts', () => 'checked the artifacts', 'checking the artifacts'],
+        handoff: ['prepared data for the next step', () => 'prepared data for the next step', 'preparing data for the next step'],
         other: ['used a tool', n => `used ${n} tools`, 'using a tool'],
     };
     const DISTINCT_TARGETS = new Set(['read', 'write', 'delete']);
+    // Calls whose target is a file worth opening from the log.
+    const OPENABLE = new Set(['read_file', 'write_file']);
 
     function describe(name, input) {
         const spec = TOOLS[name];
@@ -294,6 +347,12 @@
         const info = describe(entry.name, entry.input);
         const args = entry.input || {};
         let html = '';
+        // A file that was read or written can be opened in the side panel
+        // (preview.js handles the click).
+        const file = OPENABLE.has(entry.name) && entry.status !== 'error' ? path(args) : '';
+        if (file && window.Preview) {
+            html += `<button type="button" class="tl-open-file" data-tool-path="${esc(file)}" title="${esc(file)}">Open ${esc(shortPath(file))}</button>`;
+        }
         if (info.category === 'command' && first(args, ['command', 'cmd'])) {
             html += `<div class="tl-io-label">Command</div><pre class="tl-io">${esc(first(args, ['command', 'cmd']))}</pre>`;
         } else if (entry.name === 'write_file' && typeof args.content === 'string') {
@@ -487,9 +546,15 @@
         }
 
         pushNote(value) {
-            const entry = {t: 'note', text: clip(value, KEEP.note)};
-            this.entries.push(entry);
-            this.renderNote(entry);
+            for (const part of noteParts(clip(value, KEEP.note))) {
+                const entry = part.text ? {t: 'note', text: part.text} : {
+                    t: 'tool', id: null, name: HANDOFF, input: {}, status: 'ok',
+                    output: clip(part.data, KEEP.output), stdout: '',
+                };
+                this.entries.push(entry);
+                if (part.text) this.renderNote(entry);
+                else this.renderTool(entry);
+            }
         }
 
         renderNote(entry) {
@@ -712,7 +777,7 @@
             const options = opts || {};
             this.flushHeld();
             this.outcome = OUTCOME_LABEL[options.outcome] ? options.outcome : 'worked';
-            this.workedMs = Math.max(0, Date.now() - this.startedAt);
+            this.workedMs = Math.max(0, (options.endedAt || Date.now()) - (options.startedAt || this.startedAt));
             this.live = false;
             this.stopTimer();
             for (const entry of this.entries) {
@@ -776,9 +841,7 @@
         for (const saved of Array.isArray(entries) ? entries : []) {
             if (!saved || typeof saved !== 'object') continue;
             if (saved.t === 'note' && saved.text) {
-                const entry = {t: 'note', text: String(saved.text)};
-                turn.entries.push(entry);
-                turn.renderNote(entry);
+                turn.pushNote(String(saved.text));
             } else if (saved.t === 'status' && saved.text) {
                 const entry = {t: 'status', text: String(saved.text), tone: saved.tone === 'error' ? 'error' : ''};
                 turn.entries.push(entry);
@@ -830,6 +893,7 @@
         renderStatic(el, saved) {
             if (!saved || !Array.isArray(saved.timeline) || !saved.timeline.length) return null;
             const turn = new Turn(el, {live: false});
+            turns.set(el, turn);   // the Activity panel reads finished turns too
             turn.outcome = OUTCOME_LABEL[saved.outcome] ? saved.outcome : 'worked';
             turn.workedMs = Number(saved.workedMs) || 0;
             replay(turn, saved.timeline);

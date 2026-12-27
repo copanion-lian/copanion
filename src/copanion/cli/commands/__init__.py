@@ -35,6 +35,22 @@ class SlashCommandRegistry:
         """
         return self._resolve_name(raw_input) in self._commands
 
+    def completes_argument(self, line: str) -> bool:
+        """True when ``line`` is a command name, a space and at most one word."""
+        return self._argument_command(line) is not None
+
+    def _argument_command(self, line: str) -> SlashCommand | None:
+        text = line.lstrip()
+        name, space, argument = text.partition(" ")
+        if not text.startswith("/") or not space or " " in argument.strip():
+            return None
+        command = self._commands.get(self._resolve_name(name))
+        return command if command is not None and command.completes_argument else None
+
+    async def argument_choices(self, line: str, context: dict[str, Any]) -> list[tuple[str, str]]:
+        command = self._argument_command(line)
+        return await command.argument_choices(context) if command is not None else []
+
     async def dispatch(self, raw_input: str, context: dict[str, Any]) -> SlashResult:
         """Parse and execute a ``/command args`` string."""
         raw = raw_input.lstrip("/").strip()
