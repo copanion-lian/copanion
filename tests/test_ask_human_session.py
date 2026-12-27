@@ -142,6 +142,22 @@ def test_question_can_be_answered_after_the_asking_socket_is_gone(ask_app):
     assert ask_app.agent.answers == ["blue"]
 
 
+def test_the_server_tells_which_conversations_have_a_task(ask_app):
+    client = ask_app.client
+
+    def running():
+        return client.get("/sessions/running").json()["running"]
+
+    assert running() == {}
+    with client.websocket_connect("/ws") as websocket:
+        websocket.send_json({"task": "colour", "session_id": "ask-test"})
+        receive_type(websocket, "ask_human")
+        assert running() == {"ask-test": "question"}
+        websocket.send_json({"type": "ask_human_response", "response": "blue"})
+        receive_type(websocket, "final_result")
+        assert running() == {}
+
+
 @pytest.mark.asyncio
 async def test_second_question_waits_for_the_first_to_be_answered():
     session = server._TaskSession("session")

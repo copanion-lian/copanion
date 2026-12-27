@@ -66,6 +66,7 @@ from copanion.core.session_runtime import (
     clear_task_time_ledger_reference,
     ensure_session,
     drop_task_workspace,
+    forget_task_workspaces_since,
     get_active_task_workspace,
     get_current_session_id,
     get_task_time_ledger_reference,
@@ -1595,25 +1596,7 @@ Set scope:
                 self._session_contexts[session_id] = self._load_session_context(session_id)
             self.context = self._session_contexts[session_id]
             self._cache_tracker = self._session_cache_trackers.get(session_id)
-            self._clear_current_plan(delete_disk=False, clear_status=False)
-            self._recent_tool_calls = []
-            self._recent_failures = []
-            self._completion_rejection_history = []
-            self._pending_steers = []
-            if self.skill_executor:
-                try:
-                    reset_live_state = getattr(
-                        self.skill_executor,
-                        "reset_live_state",
-                        None,
-                    )
-                    if callable(reset_live_state):
-                        reset_live_state()
-                except Exception:
-                    logger.debug(
-                        "set_session_id(): failed to reset skill executor on session switch",
-                        exc_info=True,
-                    )
+            self._reset_live_state()
 
         # Keep exec_ctx in sync so tools that scope by session_id (result
         # store, file_state) see the same id the agent reports. The result
@@ -1654,6 +1637,78 @@ Set scope:
             logger.info(f"Found uploaded files for session {session_id}")
         else:
             logger.info(f"No uploaded files found for session {session_id}")
+
+    def _reset_live_state(self) -> None:
+        """Drop what the agent holds outside the context about recent turns."""
+        self._clear_current_plan(delete_disk=False, clear_status=False)
+        self._recent_tool_calls = []
+        self._recent_failures = []
+        self._completion_rejection_history = []
+        self._pending_steers = []
+        if self.skill_executor:
+            try:
+                reset_live_state = getattr(self.skill_executor, "reset_live_state", None)
+                if callable(reset_live_state):
+                    reset_live_state()
+            except Exception:
+                logger.debug("failed to reset the skill executor", exc_info=True)
+
+    def session_turns(self, session_id: str) -> List[Dict[str, Any]]:
+        """The messages :meth:`rewind` can go back to in a session."""
+        session_id = sanitize_session_id(session_id)
+        # Not ``self.context``: a chat channel's run puts its own there.
+        context = self._session_contexts.get(session_id)
+        if context is None and self._persist_context:
+            from copanion.core.context_store import ContextSnapshotStore
+
+            # Read only: the session is not opened here.
+            context = ContextSnapshotStore(self._context_file_base, session_id).load()
+        return context.turns() if context is not None else []
+
+    def rewind(self, turn_id: str, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Take a session (the current one by default) back to before one of
+        its messages, and return that message as :meth:`session_turns` lists it.
+
+        The message and what followed it leave the context. Files stay as they
+        are, but the next task does not continue in a workspace of the dropped
+        turns. Returns ``None``, changing nothing, when the context no longer
+        holds the message. The session must not be running.
+        """
+        session_id = sanitize_session_id(session_id or self._session_id)
+        turn = next((t for t in self.session_turns(session_id) if t["id"] == turn_id), None)
+        if turn is None:
+            return None
+        if session_id not in self._session_contexts:
+            self._session_contexts[session_id] = self._load_session_context(session_id)
+        context = self._session_contexts[session_id]
+        if not context.rewind(turn_id):
+            return None
+        self._session_cache_trackers.pop(session_id, None)
+        if context is self.context:
+            self._reset_live_state()
+            self._cache_tracker = None
+        file_base = self._plan_file_base_path()
+        if file_base:
+            try:
+                forget_task_workspaces_since(file_base, session_id, turn["sent_at"])
+            except (OSError, ValueError):
+                logger.warning("rewind: could not update the session's workspaces", exc_info=True)
+        # Taken from the session's list again when the next task starts.
+        context.set_environment_state("active_workspace", None)
+        if self._persist_context:
+            context.checkpoint()
+        logger.info(f"Rewound {session_id} to before {turn_id}")
+        return turn
+
+    async def session_at_rest(self, session_id: str, timeout: float = 5.0) -> bool:
+        """Wait for a run that has just ended to let go of a session's context."""
+        context = self._session_contexts.get(sanitize_session_id(session_id))
+        deadline = time.monotonic() + timeout
+        while context is self.context and self._run_lock.locked():
+            if time.monotonic() > deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return True
 
     def _materialize_session_for_task(self) -> None:
         """Create and touch session state when real task execution begins."""
@@ -2150,6 +2205,10 @@ Set scope:
             self._exec_ctx.abort_event.set()
         except Exception: # defensive  - never let abort() raise
             logger.exception("abort(): failed to set exec_ctx.abort_event")
+
+    def is_running(self, run_task: asyncio.Task) -> bool:
+        """Whether ``run_task``'s run has its turn, and is not queued behind another."""
+        return self._run_lock_owner is run_task
 
     def _keep_stop_for(self, run_task: asyncio.Task) -> None:
         """Keep a Stop for ``run_task``'s run and end its wait for the run lock."""
@@ -5377,6 +5436,9 @@ Use the FULL PATH shown above when calling read_file."""
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        context_window: Optional[int] = None,
+        compact_at: Optional[int] = None,
+        turn_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Run agent on a task with streaming output.
 
@@ -5387,6 +5449,11 @@ Use the FULL PATH shown above when calling read_file."""
             model: Model for this run only; ``None`` keeps the default.
             reasoning_effort: Reasoning effort for this run only; ``None``
                 keeps the configured default.
+            context_window: Size of the context window for this run, used only
+                when the size of its model is not known.
+            compact_at: Tokens at which this run summarizes older messages;
+                ``None`` keeps the configured limits.
+            turn_id: Names this message for :meth:`rewind` later.
 
         Yields:
             Events during execution:
@@ -5413,6 +5480,9 @@ Use the FULL PATH shown above when calling read_file."""
             on_tool_event=on_tool_event,
             model=model,
             reasoning_effort=reasoning_effort,
+            context_window=context_window,
+            compact_at=compact_at,
+            turn_id=turn_id,
         ):
             yield event
 
@@ -5427,10 +5497,15 @@ Use the FULL PATH shown above when calling read_file."""
         on_tool_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        context_window: Optional[int] = None,
+        compact_at: Optional[int] = None,
+        turn_id: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         selection = ModelSelection(
             model=model or None,
             reasoning_effort=reasoning_effort or None,
+            context_window=context_window or None,
+            compact_at=compact_at or None,
         )
         # One run at a time: say so to whoever is kept waiting.
         waits = self._run_lock.locked() and self._run_lock_owner is not asyncio.current_task()
@@ -5448,6 +5523,7 @@ Use the FULL PATH shown above when calling read_file."""
                     publish_current=publish_current_session,
                     updated_by="agent-run",
                 )
+            self._turn_id = turn_id
             self._materialize_session_for_task()
             previous_emitter = self._exec_ctx.on_tool_event
             if on_tool_event is not None:

@@ -777,7 +777,7 @@
             const options = opts || {};
             this.flushHeld();
             this.outcome = OUTCOME_LABEL[options.outcome] ? options.outcome : 'worked';
-            this.workedMs = Math.max(0, Date.now() - this.startedAt);
+            this.workedMs = Math.max(0, (options.endedAt || Date.now()) - (options.startedAt || this.startedAt));
             this.live = false;
             this.stopTimer();
             for (const entry of this.entries) {

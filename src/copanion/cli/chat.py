@@ -95,7 +95,7 @@ def _build_command_registry() -> SlashCommandRegistry:
         ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
         McpCommand,
     )
-    from copanion.cli.commands.edit_cmds import RetryCommand, CopyCommand
+    from copanion.cli.commands.edit_cmds import RetryCommand, RewindCommand, CopyCommand
     from copanion.cli.commands.file_cmds import OpenCommand, RevealCommand
 
     registry = SlashCommandRegistry()
@@ -106,7 +106,7 @@ def _build_command_registry() -> SlashCommandRegistry:
         ContextCommand, EnvCommand, VersionCommand,
         ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
         McpCommand,
-        RetryCommand, CopyCommand,
+        RetryCommand, RewindCommand, CopyCommand,
         OpenCommand, RevealCommand,
     ]:
         registry.register(cmd_cls())
@@ -133,6 +133,8 @@ class ChatREPL:
         self._cancel_event = asyncio.Event()
         self._last_user_input: str | None = None
         self._retry_input: str | None = None
+        # What was typed, by what was sent, where @path references differ.
+        self.typed_as: dict[str, str] = {}
         self._active_turn_task: asyncio.Task | None = None
         self._prompt_task: asyncio.Task | None = None
         # The ask_human question the next line typed answers, and the lock
@@ -531,7 +533,13 @@ class ChatREPL:
             except asyncio.CancelledError:
                 raise
             except EOFError:
-                return
+                # Ctrl-D: no answer to an open question. Go on reading, or a
+                # later question could not be answered. The pause is for a
+                # terminal that is gone and ends every read at once.
+                if self._question is not None and not self._question.done():
+                    self._question.set_exception(EOFError("no answer was given"))
+                await asyncio.sleep(0.1)
+                continue
             except KeyboardInterrupt:
                 self._cancel_event.set()
                 self.agent.abort()
@@ -556,6 +564,12 @@ class ChatREPL:
                 self._question.set_result(text)
                 self.renderer.render_slash_result("  ↪ Answer sent.")
                 continue
+            if text.startswith("/") and self.command_registry.is_known_command(text):
+                # Meant for the CLI, not for the model.
+                self.renderer.render_slash_result(
+                    f"  {text.split()[0]} works once the task is done. /stop ends it now."
+                )
+                continue
             try:
                 self.agent.steer(text, source="cli")
                 self.renderer.render_slash_result("  ↪ Steer queued.")
@@ -572,8 +586,10 @@ class ChatREPL:
         }
         # Expand @path references before sending to the agent
         from copanion.cli.at_path import expand_at_paths
+        typed = user_input
         user_input, path_count = expand_at_paths(user_input)
         if path_count:
+            self.typed_as[user_input] = typed
             self.renderer.render_slash_result(f"  📎 Expanded {path_count} file reference(s)")
 
         self.current_turn += 1
@@ -634,6 +650,7 @@ class ChatREPL:
                 user_input,
                 self._cancel_event,
                 reasoning_effort=self.model_choice.run_effort() if self.model_choice else None,
+                context_settings=self.model_choice.run_context() if self.model_choice else None,
             ):
                 etype = event.get("type", "")
 

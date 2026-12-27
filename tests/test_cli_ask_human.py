@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import copanion.tools.human_ai_coo.ask_human as ask_human_module
-from copanion.cli.chat import ChatREPL
+from copanion.cli.chat import ChatREPL, _build_command_registry
 from copanion.cli.rendering.plain_renderer import PlainRenderer
 from copanion.tools.human_ai_coo.ask_human import AskHumanTool, ask_human_input_fn_var
 
@@ -61,6 +61,8 @@ def make_repl(monkeypatch, agent, lines):
         line = next(typed, None)
         if line is None:
             await asyncio.Event().wait()
+        if line is EOFError:
+            raise EOFError
         return line
 
     repl._next_prompt_input = next_input
@@ -80,15 +82,18 @@ async def test_typed_line_answers_the_open_question(monkeypatch, capsys):
 
 
 @pytest.mark.asyncio
-async def test_typed_line_steers_when_no_question_is_open(monkeypatch):
+async def test_typed_line_steers_when_no_question_is_open(monkeypatch, capsys):
     agent = AskingAgent([])
-    repl = make_repl(monkeypatch, agent, ["use metric units"])
+    # A command is for the CLI and never reaches the model; a path is text.
+    repl = make_repl(monkeypatch, agent, ["/effort high", "use metric units", "/tmp/a.txt has them"])
+    repl.command_registry = _build_command_registry()
     agent.asked.set()
 
     async def slow_run(task, context=None, on_tool_event=None):
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.3)
         yield {"type": "final_result", "content": "done"}
 
     agent.run_stream = slow_run
     await asyncio.wait_for(repl._run_turn("weather"), 5)
-    assert agent.steered == ["use metric units"]
+    assert agent.steered == ["use metric units", "/tmp/a.txt has them"]
+    assert "/effort works once the task is done" in capsys.readouterr().out

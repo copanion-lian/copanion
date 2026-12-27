@@ -456,8 +456,8 @@ function saveConversationHistory(conversation = null, deletedId = null, latest =
 
 // The part of a saved conversation that is its thread.
 function savedThread(saved) {
-    const {title, messages, liveTurn, seen, updatedAt} = saved;
-    return {title, messages, liveTurn, seen, updatedAt};
+    const {title, customTitle, messages, liveTurn, seen, updatedAt} = saved;
+    return {title, customTitle, messages, liveTurn, seen, updatedAt};
 }
 
 // Saved conversations carry the work log of each turn. If the browser's
@@ -507,6 +507,7 @@ window.addEventListener('storage', event => {
     if (event.storageArea !== localStorage || (event.key !== 'conversationHistory'
             && !event.key?.startsWith(DELETED_SESSION_PREFIX))) return;
     loadConversationHistory();
+    if (!Object.keys(_runs).length) refreshRunsSoon(500);   // that tab may have started a task
     if (isSessionDeleted(state.sessionId)) leaveDeletedConversation();
     else if (event.key === 'conversationHistory') considerSavedCopy();
 });
@@ -589,7 +590,7 @@ function saveCurrentConversation() {
     const conversation = {
         ...existing,
         id: state.currentConversationId || existing?.id || generateConversationId(),
-        title: getConversationTitle(state.messages),
+        title: existing?.customTitle || getConversationTitle(state.messages),
         // The messages as they are now, each one copied. What happens to a
         // message later (the server's echo of it arrives, files are attached
         // to it) reaches the saved conversation with the next save and the
@@ -600,6 +601,7 @@ function saveCurrentConversation() {
         // Keep the session that owns this conversation's uploads and workspace.
         sessionId: state.sessionId,
         workspacePath: state.canvasWorkspacePath || '',
+        contextUsage: window.ContextMeter?.current() || undefined,
         // Work log of the turn that is still running, so a refresh mid-task
         // can rebuild it (the server only replays events it has not sent yet).
         liveTurn: liveTurnSnapshot() || undefined,
@@ -666,6 +668,7 @@ function loadConversation(conversationId, options = {}) {
     state.seen = cursorFrom(state.sessionId, conversation.seen);
     _savedSeen = conversation.seen ? {...state.seen} : null;
     state.viewingHistory = true;
+    window.ContextMeter?.show(conversation.contextUsage);
     loadUploadedFiles();  // Load files for this session
 
     // Tell the server we are now watching this session. If the loaded
@@ -798,6 +801,78 @@ function confirmSessionDeletion(conv) {
     });
 }
 
+// The ⋯ menu of a conversation: one menu for the whole list.
+let _historyMenuFor = null;
+let _renamingConversation = false;
+
+function openHistoryMenu(conversationId, event) {
+    event.stopPropagation();
+    const menu = document.getElementById('historyMenu');
+    _historyMenuFor = conversationId;
+    menu.showPopover();
+    const button = event.currentTarget.getBoundingClientRect();
+    const {offsetWidth: width, offsetHeight: height} = menu;
+    const below = button.bottom + 4;
+    menu.style.left = `${Math.max(8, button.right - width)}px`;
+    menu.style.top = `${below + height > innerHeight - 8 ? button.top - height - 4 : below}px`;
+}
+
+function pickHistoryMenu(action) {
+    document.getElementById('historyMenu').hidePopover();
+    if (action === 'rename') renameConversation(_historyMenuFor);
+    else deleteConversation(_historyMenuFor);
+}
+
+// Rename in place. An empty name goes back to the first message's text.
+function renameConversation(conversationId) {
+    const conv = state.conversationHistory.find(c => c.id === conversationId);
+    const item = historyList.querySelector(`.history-item[data-id="${conversationId}"]`);
+    if (!conv || !item) return;
+    const input = document.createElement('input');
+    input.className = 'history-item-input';
+    input.value = conv.title || '';
+    input.maxLength = 120;
+    input.setAttribute('aria-label', 'Conversation name');
+    input.addEventListener('click', event => event.stopPropagation());
+    let done = false;
+    const finish = save => {
+        if (done) return;
+        done = true;
+        _renamingConversation = false;
+        const name = input.value.trim();
+        if (save && name !== conv.title) setConversationTitle(conversationId, name);
+        // Only the field is replaced. The press that ended the edit may be on
+        // another conversation, whose click a new list would swallow.
+        const title = state.conversationHistory.find(c => c.id === conversationId)?.title || conv.title;
+        label.textContent = label.title = title;
+        input.replaceWith(label);
+        historyList._renderedHtml = null;
+        updateChatTitle();
+    };
+    input.addEventListener('keydown', event => {
+        event.stopPropagation();
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Enter') finish(true);
+        else if (event.key === 'Escape') finish(false);
+    });
+    input.addEventListener('blur', () => finish(true));
+    const label = item.querySelector('.history-item-title');
+    label.replaceWith(input);
+    _renamingConversation = true;
+    input.focus();
+    input.select();
+}
+
+function setConversationTitle(conversationId, name) {
+    state.conversationHistory = readConversationHistory().map(conv => {
+        if (conv.id !== conversationId) return conv;
+        const {customTitle, ...rest} = conv;
+        return name ? {...rest, customTitle: name, title: name}
+            : {...rest, title: getConversationTitle(conv.messages || [])};
+    });
+    writeConversationHistory(state.conversationHistory, conversationId);
+}
+
 async function deleteConversation(conversationId, event) {
     // Stop the click from propagating to the parent (which would load the conversation)
     if (event) {
@@ -847,6 +922,7 @@ function renderStoredMessage(msg) {
             window.Transcript.renderStatic(messageEl, msg);
         }
     }
+    if (msg.role === 'user' && !msg.steer && !msg.steeringId && !msg.answersQuestion) window.MessageEdit?.offer(messageEl);
     if (msg.reportReference) appendReportReference(messageEl, msg.reportReference);
     if (msg.role === 'assistant' && isGeneratedProgressCard(msg.progressCard)) {
         const progressId = String(msg.progressCard.id || '');
@@ -873,11 +949,47 @@ function restoreLiveTurn(snapshot) {
     setStreamingStatusText(el, 'Reconnecting…');
 }
 
-const HISTORY_DELETE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M9 7V4h6v3"/></svg>';
+const HISTORY_MORE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18.5" cy="12" r="1.6"/></svg>';
+
+// ---- Which conversations have a task under way ----
+//
+// This page only gets the events of the conversation on screen, so the server
+// is asked about the others: when something here or in another tab may have
+// changed the answer, and every few seconds while a task runs anywhere.
+
+const RUN_LABEL = {running: 'Running', queued: 'Waiting for another conversation', question: 'Waiting for your answer'};
+const RUN_EVENTS = new Set(['subscribed', 'status', 'task_started', 'ask_human', 'ask_human_answered', 'final_result', 'aborted', 'error']);
+let _runs = {};          // session id -> a key of RUN_LABEL
+let _runsTimer = null;
+let _runsAsked = 0;
+
+function refreshRunsSoon(delay = 100) {
+    clearTimeout(_runsTimer);
+    _runsTimer = setTimeout(refreshRuns, delay);
+}
+
+async function refreshRuns() {
+    const asked = ++_runsAsked;
+    try {
+        const response = await fetch('/sessions/running');
+        const runs = response.ok ? (await response.json()).running || {} : {};
+        if (asked !== _runsAsked) return;
+        _runs = runs;
+        renderHistoryList();
+    } catch (_) { /* The server is away: keep what was known and ask again. */ }
+    if (asked === _runsAsked && !document.hidden && Object.keys(_runs).length) refreshRunsSoon(4000);
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshRunsSoon(); });
+
+function runMark(conv) {
+    const label = RUN_LABEL[_runs[conv.sessionId || conv.id]];
+    return label ? `<span class="history-item-run" data-run="${_runs[conv.sessionId || conv.id]}" role="img" aria-label="${label}" title="${label}"></span>` : '';
+}
 
 // Render the history list in the sidebar
 function renderHistoryList() {
-    if (!historyList) return;
+    if (!historyList || _renamingConversation) return;
     let html;
     if (state.conversationHistory.length === 0) {
         html = '<div class="history-empty">No conversations yet</div>';
@@ -885,9 +997,10 @@ function renderHistoryList() {
         html = state.conversationHistory.map(conv => {
             const isActive = conv.id === state.currentConversationId;
             const title = escapeHtml(conv.title || 'Untitled conversation');
-            return `<div class="history-item${isActive ? ' active' : ''}" onclick="loadConversation('${conv.id}')">`
+            return `<div class="history-item${isActive ? ' active' : ''}" data-id="${conv.id}" onclick="loadConversation('${conv.id}')">`
                 + `<span class="history-item-title" title="${title}">${title}</span>`
-                + `<button class="history-item-delete" type="button" onclick="deleteConversation('${conv.id}', event)" title="Delete conversation" aria-label="Delete conversation">${HISTORY_DELETE_ICON}</button>`
+                + runMark(conv)
+                + `<button class="history-item-more" type="button" onclick="openHistoryMenu('${conv.id}', event)" title="More" aria-label="More actions for ${title}">${HISTORY_MORE_ICON}</button>`
                 + `</div>`;
         }).join('');
     }
@@ -2278,6 +2391,7 @@ function connectWebSocket() {
             return;
         }
         console.log('WebSocket disconnected');
+        window.MessageEdit?.release();
         if (state.wsPingInterval) { clearInterval(state.wsPingInterval); state.wsPingInterval = null; }
         statusDot.classList.remove('connected');
         statusDot.classList.add('disconnected');
@@ -2601,7 +2715,9 @@ function handleWebSocketMessage(data) {
         return;
     }
 
+    if (RUN_EVENTS.has(data.type)) refreshRunsSoon();
     window.Activity?.onEvent(data);
+    window.ContextMeter?.onEvent(data);
 
     // Note the highest seq applied to this thread so a future re-subscribe
     // (tab switch, refresh) tells the server not to replay events it already
@@ -2654,6 +2770,11 @@ function handleWebSocketMessage(data) {
                 state.waitingForHumanInput = false;
                 setActionButtonStop();
                 updateStepsStatus('running', 'Running');
+                // The start of the task is not sent again to a page that has
+                // seen it, and the page forgets it with the conversation.
+                if (!state.turnStartedAt && data.started_at) {
+                    state.turnStartedAt = Math.min(Number(data.started_at) * 1000, Date.now());
+                }
             } else {
                 const hadRunningStatus = !!stepsStatus.querySelector('.status-running');
                 const currentStatusText = (stepsStatus.textContent || '').trim();
@@ -2713,7 +2834,12 @@ function handleWebSocketMessage(data) {
             }
             const taskText = data.task || '';
             if (!taskText) break;
-            if (!claimOwnMessage(taskText, 'task', data.seq)) {
+            // An edited message replaces the one it was made from, and all
+            // that followed. A replay may find that already done.
+            const known = !data.rewound ? claimOwnMessage(taskText, 'task', data.seq, data.turn_id)
+                : data.replayed && state.messages.some(m => m.echoed === data.seq && m.content === taskText);
+            if (!known) {
+                if (data.rewound) window.MessageEdit?.cut(data.rewound);
                 // Remove the welcome card if still showing.
                 const welcome = messagesContainer.querySelector('.welcome-message');
                 if (welcome) welcome.remove();
@@ -2721,10 +2847,12 @@ function handleWebSocketMessage(data) {
                     ? new Date(data.started_at * 1000).toISOString()
                     : new Date().toISOString();
                 const msgEl = createMessageElement('user', taskText, false, ts);
+                window.MessageEdit?.offer(msgEl);
                 messagesContainer.appendChild(msgEl);
                 state.messages.push({
                     role: 'user', content: taskText, timestamp: ts,
                     ...(typeof data.seq === 'number' ? {echoed: data.seq} : {}),
+                    ...(data.turn_id ? {turnId: data.turn_id} : {}),
                 });
                 // Persist the reconstructed conversation so it shows in the
                 // history list even if the user never receives final_result.
@@ -2858,7 +2986,7 @@ function handleWebSocketMessage(data) {
 
         case 'final_result':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.content, data.steps, data.tool_calls, {used: turnModelFrom(data)});
+            finishAssistantMessage(data.content, data.steps, data.tool_calls, {used: turnModelFrom(data), ...turnTimesFrom(data)});
             updateStepsStatus('idle', 'Completed');
             state.currentTurnStep = null;
             state.currentPlan = null;
@@ -2870,7 +2998,7 @@ function handleWebSocketMessage(data) {
             
         case 'aborted':
             finishPendingIaiWidgets();
-            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped', used: turnModelFrom(data)});
+            finishAssistantMessage(data.message, data.step, data.tool_calls, {outcome: 'stopped', used: turnModelFrom(data), ...turnTimesFrom(data)});
             updateStepsStatus('idle', 'Stopped');
             state.currentTurnStep = null;
             state.currentPlan = null;
@@ -2915,6 +3043,10 @@ function handleWebSocketMessage(data) {
             break;
         }
 
+        case 'rewind_refused':
+            window.MessageEdit?.release(data.message);
+            break;
+
         case 'steer_applied':
             // The running task has now read the guidance.
             if (state.isStreaming) liveTurn().addStatus('Picked up your guidance.');
@@ -2954,6 +3086,7 @@ function handleWebSocketMessage(data) {
 
         case 'error':
             console.log('Received error event:', data.message);
+            window.MessageEdit?.release();
             showError(data.message);
             if (window.ModelPicker && /^(Unknown model|Invalid (model|reasoning_effort))/.test(String(data.message || ''))) {
                 window.ModelPicker.refresh({force: true});
@@ -2977,6 +3110,10 @@ function handleWebSocketMessage(data) {
             // Live task plan (CLI-style). Render it in the on-going turn area.
             state.currentPlan = data.plan || null;
             renderInlinePlan();
+            break;
+
+        case 'context_usage':
+            // Shown by context_meter.js.
             break;
 
         default:
@@ -3487,10 +3624,13 @@ function createMessageElement(role, content, isStreaming = false, timestamp = nu
     return messageDiv;
 }
 
-// Model and reasoning effort picked in the composer. Empty when the user
-// has not picked any: the server then uses its defaults.
+// Model, reasoning effort and context limits picked in the composer. Empty
+// when the user has not picked any: the server then uses its defaults.
 function modelSelection() {
-    return window.ModelPicker ? window.ModelPicker.payload() : {};
+    return {
+        ...window.ModelPicker?.payload(),
+        ...window.ContextMeter?.payload(window.ModelPicker?.current()),
+    };
 }
 
 // Name the model that wrote a reply, next to its time.
@@ -3741,12 +3881,19 @@ function turnModelFrom(data) {
     return state.turnModel;
 }
 
+// When a turn that ended while the page was elsewhere began and ended. One
+// that was watched to its end goes by the page's own clock.
+function turnTimesFrom(data) {
+    const startedAt = Number(data.started_at) * 1000, endedAt = Number(data.finished_at) * 1000;
+    return data.replayed && startedAt > 0 && endedAt >= startedAt ? {startedAt, endedAt} : {};
+}
+
 // Finish the running turn: fold its work log and show the answer under it.
 function finishAssistantMessage(content, steps, toolCalls, options = {}) {
     // Calls carried over from a split that have no bubble yet end with the turn.
     if (state.carriedCalls && state.carriedCalls.length) liveTurn();
     let assistantMsg = document.querySelector('.message.assistant.streaming');
-    const deliveredAt = new Date().toISOString();
+    const deliveredAt = new Date(options.endedAt || Date.now()).toISOString();
     const outcome = options.outcome || 'worked';
     let saved = null;
 
@@ -3771,7 +3918,7 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
         if (turn) {
             // The last thing the model wrote is usually the answer itself.
             turn.settleAgainst(content, isSameAsAnswer);
-            if (turn.hasEntries()) saved = turn.finish({outcome});
+            if (turn.hasEntries()) saved = turn.finish({outcome, startedAt: options.startedAt, endedAt: options.endedAt});
             else turn.discard();
         }
         // The streaming bubble was created when the agent started working.
@@ -3809,10 +3956,11 @@ function finishAssistantMessage(content, steps, toolCalls, options = {}) {
 // it and report that nothing needs drawing. Anywhere else (another tab,
 // another device, this tab after it took over a copy without the message)
 // there is no such message and the caller draws it.
-function claimOwnMessage(text, kind, seq) {
+function claimOwnMessage(text, kind, seq, turnId) {
     const settle = message => {
         delete message.awaitingEcho;
         if (typeof seq === 'number') message.echoed = seq;
+        if (turnId) message.turnId = turnId;
         return true;
     };
     const users = state.messages.filter(m => m && m.role === 'user');
@@ -3849,7 +3997,7 @@ function showSteerMessage(content, {timestamp = null, echoed, awaitingEcho} = {}
     splitLiveTurnForInsert();
     messagesContainer.appendChild(createMessageElement('user', content, false, at));
     state.messages.push({
-        role: 'user', content, timestamp: at,
+        role: 'user', content, timestamp: at, steer: true,
         ...(awaitingEcho ? {awaitingEcho} : {}),
         ...(typeof echoed === 'number' ? {echoed} : {}),
     });
@@ -4998,6 +5146,7 @@ async function sendMessage() {
     
     // Add user message
     const userMessage = createMessageElement('user', content);
+    window.MessageEdit?.offer(userMessage);
     messagesContainer.appendChild(userMessage);
     
     state.messages.push({
@@ -5219,6 +5368,7 @@ function clearConversation() {
     state.sessionId = generateSessionId();
     rememberSessionId(state.sessionId);
     console.log('New conversation session ID:', state.sessionId);
+    window.ContextMeter?.show(null);
     // Detach from any previous session subscription on the server so its
     // in-flight events stop streaming into this fresh conversation.
     sendSubscribe();
