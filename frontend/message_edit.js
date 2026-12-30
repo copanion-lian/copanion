@@ -73,6 +73,7 @@
         const box = document.createElement('form');
         box.className = 'message-editor';
         box.innerHTML = `
+            <div></div>
             <textarea rows="1" aria-label="Edit message"></textarea>
             <div class="message-editor-bar">
                 <span>Later messages are removed. Files stay as they are.</span>
@@ -80,7 +81,9 @@
                 <button type="submit">Send</button>
             </div>`;
         const input = box.querySelector('textarea');
-        input.value = message.content;
+        const sent = window.Quote.split(message.content);
+        box.querySelector('div').innerHTML = window.Quote.blocks(sent.quotes);
+        input.value = sent.text;
         const fit = () => {
             input.style.height = 'auto';
             input.style.height = `${input.scrollHeight}px`;
@@ -103,7 +106,7 @@
         });
         element.classList.add('editing');
         element.prepend(box);
-        open = {element, message, turnId: turn.id, box, sending: false};
+        open = {element, message, turnId: turn.id, box, quotes: sent.quotes, sending: false};
         fit();
         input.focus();
         input.setSelectionRange(input.value.length, input.value.length);
@@ -123,8 +126,9 @@
     }
 
     function send() {
-        const text = open?.box.querySelector('textarea').value.trim();
-        if (!text || open.sending) return;
+        const typed = open?.box.querySelector('textarea').value.trim();
+        if (!typed || open.sending) return;
+        const text = window.Quote.join(typed, open.quotes);
         if (state.isStreaming) {
             showNotification('Stop the running task before editing a message', 'info');
             return;

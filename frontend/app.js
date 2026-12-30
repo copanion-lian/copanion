@@ -234,6 +234,7 @@ function cursorAhead(saved, mine) {
 const messagesContainer = document.getElementById('messagesContainer');
 const messageInput = document.getElementById('messageInput');
 const actionBtn = document.getElementById('actionBtn');
+const quoteTray = window.Quote.tray(document.getElementById('quotePill'));
 const inputHint = document.getElementById('inputHint');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
@@ -290,6 +291,9 @@ document.addEventListener('DOMContentLoaded', () => {
         },
         notify: showNotification,
     });
+    window.Quote.offer(messagesContainer, [
+        {label: 'Quote', run: quoteInMain},
+    ]);
     connectWebSocket();
     setupEventListeners();
     ensureThreadFollowing();
@@ -556,6 +560,11 @@ function considerSavedCopy() {
     }, 600);
 }
 
+function quoteInMain(passage) {
+    quoteTray.add(passage);
+    messageInput.focus();
+}
+
 // Generate a unique conversation ID
 function generateConversationId() {
     return 'conv_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
@@ -565,7 +574,7 @@ function generateConversationId() {
 function getConversationTitle(messages) {
     const firstUserMsg = messages.find(m => m.role === 'user');
     if (firstUserMsg) {
-        const text = firstUserMsg.content;
+        const text = window.Quote.split(firstUserMsg.content).text;
         // Truncate to first 40 characters
         return text.length > 40 ? text.substring(0, 40) + '...' : text;
     }
@@ -669,6 +678,7 @@ function loadConversation(conversationId, options = {}) {
     _savedSeen = conversation.seen ? {...state.seen} : null;
     state.viewingHistory = true;
     window.ContextMeter?.show(conversation.contextUsage);
+    if (!options.adopt) quoteTray.clear();   // they are passages of the one being left
     loadUploadedFiles();  // Load files for this session
 
     // Tell the server we are now watching this session. If the loaded
@@ -3608,7 +3618,7 @@ function createMessageElement(role, content, isStreaming = false, timestamp = nu
     const timeStr = formatMessageTime(timestamp);
     const copyBtn = (isAssistant && content && !isStreaming) ? COPY_BUTTON_HTML : '';
     // What the user typed is shown as typed; replies are Markdown.
-    const body = isAssistant ? formatContent(content) : escapeHtml(content);
+    const body = isAssistant ? formatContent(content) : window.Quote.html(content);
     
     messageDiv.innerHTML = `
         <div class="message-content">${body}</div>
@@ -5067,9 +5077,10 @@ function showError(errorMessage) {
 
 // Send message
 async function sendMessage() {
-    const content = messageInput.value.trim();
-    
-    if (!content) return;
+    const typed = messageInput.value.trim();
+
+    if (!typed) return;
+    const content = quoteTray.compose(typed);
     if (isSessionDeleted(state.sessionId)) leaveDeletedConversation();
 
     // ── ask_human response path ──
@@ -5098,6 +5109,7 @@ async function sendMessage() {
 
         // Clear input and restore placeholder
         messageInput.value = '';
+        quoteTray.clear();
         messageInput.placeholder = PLACEHOLDER.idle;
         autoResizeTextarea();
 
@@ -5169,6 +5181,7 @@ async function sendMessage() {
 
     // Clear input
     messageInput.value = '';
+    quoteTray.clear();
     autoResizeTextarea();
     
     scrollToBottom(true);
@@ -5298,6 +5311,7 @@ function sendSteerMessage(content) {
     showSteerMessage(content, {awaitingEcho: 'steer'});
 
     messageInput.value = '';
+    quoteTray.clear();
     autoResizeTextarea();
     scrollToBottom(true);
 
@@ -5369,6 +5383,7 @@ function clearConversation() {
     rememberSessionId(state.sessionId);
     console.log('New conversation session ID:', state.sessionId);
     window.ContextMeter?.show(null);
+    quoteTray.clear();
     // Detach from any previous session subscription on the server so its
     // in-flight events stop streaming into this fresh conversation.
     sendSubscribe();

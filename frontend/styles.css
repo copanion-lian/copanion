@@ -365,6 +365,7 @@ a { color: inherit; }
     display: flex; align-items: center; gap: 4px;
     margin-top: 8px; min-height: 26px;
     color: var(--text-2); font-size: 12px;
+    user-select: none; -webkit-user-select: none;   /* not part of a selection across messages */
 }
 .message-time { font-variant-numeric: tabular-nums; }
 /* The model that wrote a reply stays on the line of the time: a long id is
@@ -668,6 +669,37 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .input-wrapper textarea::placeholder { color: var(--text-2); }
 .chat-main:has(.welcome-message) .input-wrapper textarea { min-height: 52px; }
 
+/* Quoted passages (quote.js): marked where they stand and named beside the
+   message box, then shown in the sent message. And the menu at a selection. */
+::highlight(quote) { background-color: var(--primary-glow); }
+.quote-mark {
+    display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; margin: 0 2px 0 4px; padding: 0 4px;
+    border-radius: 8px; background: var(--primary); color: var(--bg-0); font: 600 10.5px/1 var(--font-ui); font-variant-numeric: tabular-nums;
+    vertical-align: 1px; user-select: none; -webkit-user-select: none;
+}
+.quote-mark::before { content: attr(data-n); }
+.quote-mark:hover { background: var(--error); color: var(--on-error); }
+.quote-pill { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; border-radius: 999px; background: var(--primary-muted); color: var(--primary); font-size: 12.5px; }
+.quote-pill[hidden] { display: none; }
+.quote-pill button { height: 28px; border-radius: 999px; color: inherit; }
+.quote-pill button:first-child { min-width: 0; padding: 0 2px 0 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.quote-pill button:last-child { flex: none; width: 24px; display: flex; align-items: center; justify-content: center; }
+.quote-pill button:hover { color: var(--text-0); }
+.quote-pill svg { width: 11px; height: 11px; }
+.quote-number { flex: none; color: var(--text-1); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.sent-quote { max-height: 7.5em; margin-bottom: 8px; padding-left: 11px; border-left: 2px solid var(--border-focus); overflow-y: auto; overscroll-behavior: contain; color: var(--text-1); font-size: 13.5px; line-height: 1.5; }
+.sent-quote .quote-number { display: block; }
+/* The words after the last one are bare text: it is the last child all the same. */
+.message-content > .sent-quote:last-child { margin-bottom: 8px; }
+.quote-menu { position: fixed; inset: auto; padding: 4px; border: 1px solid var(--border-hover); border-radius: 11px; background: var(--surface); color: var(--text-0); box-shadow: var(--shadow-lg); transition: none; }
+.quote-menu:popover-open { display: flex; gap: 2px; }
+.quote-menu button { height: 28px; padding: 0 10px; border-radius: 7px; font-size: 13px; }
+.quote-menu button:hover { background: var(--surface-hover); }
+
+/* What goes with the message, above its text. Without any the row has no height. */
+.composer-extras { display: flex; flex-wrap: wrap; gap: 0 6px; margin-left: -6px; }
+.composer-extras > * { margin-bottom: 9px; }
+
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; margin-left: -6px; }
 .composer-left, .composer-right { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .composer-right { flex: none; gap: 2px; }
@@ -777,13 +809,11 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .picker-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .picker-caret { width: 13px; height: 13px; flex: none; opacity: .55; transition: transform var(--t-fast); }
 .picker-btn[aria-expanded="true"] .picker-caret { transform: rotate(180deg); }
-/* The pickers share the composer's bottom row with the attach button, the
-   attached-files chip and the send button. fit() in model_picker.js decides
-   what gives way when the row is too short for all of it: first the files
-   chip folds to its icon and a count (.is-tight; it still reads out its full
-   text), then the model name is cut short, and when too little of the name
-   would be left the pickers and the send button take a line of their own
-   (--row-least is the room they need to stay). The effort name is whole
+/* The pickers share the composer's bottom row with the attach button and the
+   send button. When the row is too short for all of it the model name is cut
+   short, and when too little of the name would be left the pickers and the
+   send button take a line of their own (--row-least, set by fit() in
+   model_picker.js, is the room they need to stay). The effort name is whole
    wherever there is room for it: it takes the free room first, and the
    model name gets what remains. */
 .composer-bar { flex-wrap: wrap; }
@@ -791,11 +821,6 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .composer-bar > #composerControls { flex: 1 1 0; min-width: min(100%, var(--row-least, 140px)); justify-content: flex-end; }
 .picker[data-picker="model"] { flex: 1 1 min(64px, 30%); max-width: max-content; }
 .picker[data-picker="effort"] { flex: 100000 1 54px; max-width: max-content; }
-.composer-bar.is-tight .summary-btn[data-count] > .summary-count { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.composer-bar.is-tight .summary-btn[data-count] > :is(.summary-sep, .summary-size, .caret-icon) { display: none; }
-.composer-bar.is-tight .summary-btn[data-count]::after { content: attr(data-count); content: attr(data-count) / ""; order: 1; color: var(--text-0); font-variant-numeric: tabular-nums; }
-.composer-bar.is-tight .summary-btn[data-count] > .details-error-badge { order: 2; }
-.composer-bar.is-tight .summary-progress-inline { display: none; }
 /* The menu is drawn over the whole page (a popover, in the top layer) and
    place() in model_picker.js puts it beside its button in window
    coordinates, with --picker-room as the width it may take. Nothing around
@@ -859,7 +884,7 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 }
 .suggestion:hover { background: var(--bg-2); border-color: var(--border-hover); color: var(--text-0); }
 
-/* Attached files: a chip in the composer bar plus a popover drawer */
+/* Attached files: a chip above the message text plus a popover drawer */
 .files-summary-bar { display: none; align-items: center; gap: 8px; min-width: 0; }
 .file-upload-area.has-files .files-summary-bar { display: flex; }
 .summary-btn {
