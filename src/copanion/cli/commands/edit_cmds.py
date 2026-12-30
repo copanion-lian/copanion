@@ -1,7 +1,8 @@
-"""Editing commands: /retry, /rewind, /copy."""
+"""Editing commands: /retry, /rewind, /copy, /btw."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from copanion.cli.commands.base import SlashCommand, SlashResult
@@ -71,6 +72,43 @@ class RewindCommand(SlashCommand):
             "✓ Back to before that message. It is in the prompt to edit and send. "
             "Files stay as they are."
         ))
+
+
+class SideQuestionCommand(SlashCommand):
+    name = "btw"
+    description = "Ask about this conversation without adding to it, also during a task"
+    usage = "/btw <question>"
+    category = "Editing"
+    while_running = True
+
+    def __init__(self) -> None:
+        self._earlier: dict[str, list[dict[str, str]]] = {}  # by session
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    async def execute(self, args: str, ctx: dict[str, Any]) -> SlashResult:
+        if not args.strip():
+            return SlashResult(text=f"Usage: {self.usage}", is_error=True)
+        # The prompt stays usable while the answer is written.
+        task = asyncio.create_task(self._answer(args.strip(), ctx))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return SlashResult(text="  Asking on the side…")
+
+    async def _answer(self, question: str, ctx: dict[str, Any]) -> None:
+        agent, choice, renderer = ctx["agent"], ctx.get("model_choice"), ctx["renderer"]
+        session_id = agent._session_id
+        earlier = self._earlier.setdefault(session_id, [])
+        try:
+            answer = await agent.side_chat(
+                question, earlier[-40:], session_id=session_id,
+                reasoning_effort=choice.run_effort() if choice else None,
+            )
+        except Exception as exc:
+            renderer.render_slash_result(f"  /btw got no answer: {exc}", True)
+            return
+        earlier += [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]
+        renderer.render_slash_result(f"\n  /btw {question}")
+        renderer.render_history_message("assistant", answer)
 
 
 class CopyCommand(SlashCommand):

@@ -24,6 +24,8 @@ class SlashCommand(ABC):
     category: str = "General"
     # True when ``argument_choices`` has something to offer after the name.
     completes_argument: bool = False
+    # True when the command can also be used during a turn.
+    while_running: bool = False
 
     async def argument_choices(self, context: dict[str, Any]) -> list[tuple[str, str]]:
         """Values the argument can take, each with a short note, for completion."""

@@ -63,6 +63,7 @@ from copanion.api.background_tasks import (
 from copanion.api.models import (
     RunTaskRequest,
     RunTaskResponse,
+    SideChatRequest,
     ToolsListResponse,
     ToolInfo,
     ContextResponse,
@@ -1814,6 +1815,32 @@ def create_app(
         if agent is None:
             raise HTTPException(status_code=503, detail="Agent not initialized")
         return {"turns": agent.session_turns(session_id)}
+
+    @app.post("/sessions/{session_id}/side-chat")
+    async def side_chat(session_id: str, request: SideChatRequest):
+        """Answer a question about a conversation without adding to it.
+
+        Works while its task runs, or another one's: this is not a run.
+        """
+        agent = getattr(shared_state.get("components"), "agent", None)
+        if agent is None:
+            raise HTTPException(status_code=503, detail="Agent not initialized")
+        try:
+            choice = await _model_catalog().resolve(request.model, request.reasoning_effort)
+        except ModelSelectionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            answer = await agent.side_chat(
+                request.question,
+                [message.model_dump() for message in request.earlier],
+                session_id=session_id,
+                model=choice.model,
+                reasoning_effort=choice.reasoning_effort,
+            )
+        except Exception as exc:
+            logger.warning(f"Side chat failed for {session_id}: {exc}")
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"answer": answer}
 
     @app.post("/sessions/{session_id}/abort")
     async def abort_session(session_id: str):
