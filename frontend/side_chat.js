@@ -73,11 +73,11 @@
     async function ask() {
         const typed = input().value.trim();
         const sessionId = session();
-        if (!typed || asking.has(sessionId)) return;
+        const question = quotes.compose(typed);
+        if (!question || asking.has(sessionId)) return;
         if (!state.messages.length) {
             return showNotification('Send a message in the main chat first', 'info');
         }
-        const question = quotes.compose(typed);
         const held = quotes.list();
         const controller = new AbortController();
         asking.set(sessionId, {question, controller});
@@ -168,7 +168,7 @@
             }
         });
         window.Quote.offer(byId('sideChatThread'), [
-            {label: 'Quote', run: passage => { quotes.add(passage); input().focus(); }},
+            {label: 'Quote', comment: true, run: passage => { quotes.add(passage); input().focus(); }},
             {label: 'Add to main chat', run: quoteInMain},
         ]);
         render();

@@ -89,12 +89,14 @@
             input.style.height = `${input.scrollHeight}px`;
         };
         input.addEventListener('input', fit);
-        input.addEventListener('keydown', event => {
+        // What was said about a quote can be changed too.
+        box.querySelectorAll('.quote-comment').forEach(comment => { comment.contentEditable = 'plaintext-only'; });
+        box.addEventListener('keydown', event => {
             if (event.isComposing || event.keyCode === 229) return;
             if (event.key === 'Escape') {
                 event.stopPropagation();
                 close();
-            } else if (event.key === 'Enter' && !event.shiftKey) {
+            } else if (event.key === 'Enter' && !event.shiftKey && event.target.tagName !== 'BUTTON') {
                 event.preventDefault();
                 box.requestSubmit();
             }
@@ -127,8 +129,11 @@
 
     function send() {
         const typed = open?.box.querySelector('textarea').value.trim();
-        if (!typed || open.sending) return;
-        const text = window.Quote.join(typed, open.quotes);
+        if (!open || open.sending) return;
+        const comments = [...open.box.querySelectorAll('.quote-comment')];
+        const text = window.Quote.join(typed, open.quotes.map(quote =>
+            ({...quote, comment: quote.comment && comments.shift().innerText.trim()})));
+        if (!text) return;
         if (state.isStreaming) {
             showNotification('Stop the running task before editing a message', 'info');
             return;

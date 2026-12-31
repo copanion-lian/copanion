@@ -234,7 +234,7 @@ function cursorAhead(saved, mine) {
 const messagesContainer = document.getElementById('messagesContainer');
 const messageInput = document.getElementById('messageInput');
 const actionBtn = document.getElementById('actionBtn');
-const quoteTray = window.Quote.tray(document.getElementById('quotePill'));
+const quoteTray = window.Quote.tray(document.getElementById('quoteCards'), updateActionButtonForInput);
 const inputHint = document.getElementById('inputHint');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
@@ -296,7 +296,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     window.SideChat?.attach();
     window.Quote.offer(messagesContainer, [
-        {label: 'Quote', run: quoteInMain},
+        {label: 'Quote', comment: true, run: quoteInMain},
         {label: 'Ask in side chat', run: passage => window.SideChat?.askAbout(passage)},
     ]);
     connectWebSocket();
@@ -580,7 +580,8 @@ function generateConversationId() {
 function getConversationTitle(messages) {
     const firstUserMsg = messages.find(m => m.role === 'user');
     if (firstUserMsg) {
-        const text = window.Quote.split(firstUserMsg.content).text;
+        const {text: words, quotes} = window.Quote.split(firstUserMsg.content);
+        const text = words || quotes.find(quote => quote.comment)?.comment || '';
         // Truncate to first 40 characters
         return text.length > 40 ? text.substring(0, 40) + '...' : text;
     }
@@ -2276,7 +2277,7 @@ function updateActionButtonForInput() {
         setActionButtonStopping();
         return;
     }
-    if (messageInput.value.trim()) {
+    if (quoteTray.compose(messageInput.value.trim())) {
         setButton('send', 'Send steering guidance');
         if (inputHint) inputHint.textContent = HINT.steer;
     } else {
@@ -5089,8 +5090,8 @@ function showError(errorMessage) {
 async function sendMessage() {
     const typed = messageInput.value.trim();
 
-    if (!typed) return;
     const content = quoteTray.compose(typed);
+    if (!content) return;
     if (isSessionDeleted(state.sessionId)) leaveDeletedConversation();
 
     // ── ask_human response path ──
