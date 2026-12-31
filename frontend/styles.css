@@ -669,7 +669,7 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .input-wrapper textarea::placeholder { color: var(--text-2); }
 .chat-main:has(.welcome-message) .input-wrapper textarea { min-height: 52px; }
 
-/* Quoted passages (quote.js): marked where they stand and named beside the
+/* Quoted passages (quote.js): marked where they stand and shown as cards in the
    message box, then shown in the sent message. And the menu at a selection. */
 ::highlight(quote) { background-color: var(--primary-glow); }
 .quote-mark {
@@ -678,23 +678,34 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
     vertical-align: 1px; user-select: none; -webkit-user-select: none;
 }
 .quote-mark::before { content: attr(data-n); }
-.quote-mark:hover { background: var(--error); color: var(--on-error); }
-.quote-pill { width: max-content; max-width: 100%; display: flex; align-items: center; border-radius: 999px; background: var(--primary-muted); color: var(--primary); font-size: 12.5px; }
-.quote-pill[hidden] { display: none; }
-.quote-pill button { height: 28px; border-radius: 999px; color: inherit; }
-.quote-pill button:first-child { min-width: 0; padding: 0 2px 0 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.quote-pill button:last-child { flex: none; width: 24px; display: flex; align-items: center; justify-content: center; }
-.quote-pill button:hover { color: var(--text-0); }
-.quote-pill svg { width: 11px; height: 11px; }
-.side-chat-box .quote-pill { margin-bottom: 6px; }
+.quote-mark:hover { background: var(--text-0); }
+.quote-cards { max-height: 148px; display: flex; flex-wrap: wrap; gap: 6px; overflow-y: auto; }
+.quote-cards:empty { display: none; }
+.quote-card { position: relative; width: 236px; max-width: 100%; border: 1px solid var(--border); border-radius: 12px; }
+.quote-card:hover { background: var(--surface-hover); }
+.quote-card button:first-child { width: 100%; padding: 7px 28px 7px 38px; text-align: left; font-size: 13px; line-height: 19px; }
+.quote-card button:first-child :is(svg, i) { position: absolute; top: 7px; left: 10px; width: 20px; height: 20px; color: var(--text-2); font: 600 10px/17px var(--font-ui); text-align: center; }
+.quote-card :is(b, q span) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quote-card b { font-weight: 500; }
+.quote-card q { display: flex; color: var(--text-2); }
+.quote-card button:last-child { position: absolute; top: 7px; right: 8px; }
+.quote-card:not(:hover, :focus-within) button:last-child { opacity: 0; }
+.quote-card button:last-child svg { width: 12px; height: 12px; }
+.side-chat-box .quote-cards { margin-bottom: 8px; }
 .sent-quote { max-height: 7.5em; margin-bottom: 8px; padding-left: 11px; border-left: 2px solid var(--border-focus); overflow-y: auto; overscroll-behavior: contain; color: var(--text-1); font-size: 13.5px; line-height: 1.5; }
 .quote-number { display: block; font-size: 12px; font-weight: 500; }
 /* The words after the last one are bare text: it is the last child all the same. */
-.message-content > .sent-quote:last-child { margin-bottom: 8px; }
+.message-content > :is(.sent-quote, .quote-comment):last-child { margin-bottom: 8px; }
+.quote-comment { margin: -2px 0 12px; white-space: pre-wrap; }
 .quote-menu { position: fixed; inset: auto; padding: 4px; border: 1px solid var(--border-hover); border-radius: 11px; background: var(--surface); color: var(--text-0); box-shadow: var(--shadow-lg); transition: none; }
-.quote-menu:popover-open { display: flex; gap: 2px; }
+.quote-menu div { display: flex; gap: 2px; }
+.quote-menu form { width: 320px; max-width: calc(100vw - 26px); display: flex; align-items: flex-end; gap: 4px; }
+.quote-menu :is(div, form)[hidden] { display: none; }
+.quote-menu textarea { flex: 1; min-width: 0; max-height: 120px; padding: 4px 8px; border: 0; outline: 0; background: none; color: inherit; font: 13.5px/20px var(--font-ui); resize: none; field-sizing: content; }
+.quote-menu textarea::placeholder { color: var(--text-2); }
 .quote-menu button { height: 28px; padding: 0 10px; border-radius: 7px; font-size: 13px; }
-.quote-menu button:hover { background: var(--surface-hover); }
+.quote-menu button:not(.action-btn):hover { background: var(--surface-hover); }
+.quote-menu .action-btn { width: 28px; border-radius: 50%; }
 
 /* What goes with the message, above its text. Without any the row has no height. */
 .composer-extras { display: flex; flex-wrap: wrap; gap: 0 6px; margin-left: -6px; }
@@ -731,8 +742,8 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .action-btn[data-state="stopping"] .icon-stop { display: block; }
 .action-btn[data-state="stopping"] { opacity: .45; }
 /* Nothing typed and nothing running: the button waits quietly. */
-.composer:has(textarea:placeholder-shown) .action-btn[data-state="send"] { background: var(--bg-4); color: var(--bg-0); }
-[data-theme="dark"] .composer:has(textarea:placeholder-shown) .action-btn[data-state="send"] { color: var(--text-2); }
+.composer:has(textarea:placeholder-shown):not(:has(.commented)) .action-btn[data-state="send"] { background: var(--bg-4); color: var(--bg-0); }
+[data-theme="dark"] .composer:has(textarea:placeholder-shown):not(:has(.commented)) .action-btn[data-state="send"] { color: var(--text-2); }
 
 .input-hint { max-width: var(--thread-width); min-height: 17px; margin: 7px auto 0; text-align: center; font-size: 11.5px; line-height: 17px; color: var(--text-2); }
 .input-hint kbd { font-family: inherit; font-size: inherit; }
@@ -1135,7 +1146,7 @@ pre:hover > .code-copy-btn, .code-copy-btn:focus-visible { opacity: 1; }
 .side-chat-box .input-wrapper { align-items: flex-end; }
 .side-chat-box .input-wrapper textarea { max-height: 160px; min-height: 28px; padding-top: 3px; font-size: 14px; }
 .side-chat-box .action-btn { width: 28px; height: 28px; }
-.side-chat-box:has(textarea:placeholder-shown) .action-btn[data-state="send"] { opacity: .3; }
+.side-chat-box:has(textarea:placeholder-shown):not(:has(.commented)) .action-btn[data-state="send"] { opacity: .3; }
 .activity-header { flex: none; height: 48px; padding: 0 8px 0 16px; display: flex; align-items: center; justify-content: space-between; }
 .activity-header h2 { font-size: 13px; font-weight: 500; }
 .activity-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px 16px; }
