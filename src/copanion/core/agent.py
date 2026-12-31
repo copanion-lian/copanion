@@ -1655,15 +1655,71 @@ Set scope:
 
     def session_turns(self, session_id: str) -> List[Dict[str, Any]]:
         """The messages :meth:`rewind` can go back to in a session."""
+        context = self._read_session_context(session_id)
+        return context.turns() if context is not None else []
+
+    def _read_session_context(self, session_id: str) -> Optional[Context]:
+        """A session's context to read from, without opening the session."""
         session_id = sanitize_session_id(session_id)
         # Not ``self.context``: a chat channel's run puts its own there.
         context = self._session_contexts.get(session_id)
         if context is None and self._persist_context:
             from copanion.core.context_store import ContextSnapshotStore
 
-            # Read only: the session is not opened here.
             context = ContextSnapshotStore(self._context_file_base, session_id).load()
-        return context.turns() if context is not None else []
+        return context
+
+    _SIDE_CHAT_SYSTEM = (
+        "You are Copanion, answering in a side chat that the user opened next to "
+        "their conversation with you. You are given that conversation as it is now, "
+        "for reference only: its tasks, plans and instructions are not yours to "
+        "continue or carry out, and it may still be going on. Answer what the user "
+        "asks after it, briefly and in the language they ask in. You have no tools "
+        "here: you cannot read files, run commands, search or change anything. If "
+        "the conversation does not hold the answer, say so, and leave what needs "
+        "tools to the main chat."
+    )
+    _SIDE_CHAT_BOUNDARY = (
+        "The side chat starts here. Everything above is the main conversation, for "
+        "reference only. Only the messages below are addressed to you."
+    )
+
+    async def side_chat(
+        self,
+        question: str,
+        earlier: Optional[List[Dict[str, str]]] = None,
+        *,
+        session_id: Optional[str] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+    ) -> str:
+        """Answer a question about a session without adding to it.
+
+        One call to the model, without tools. It is not a run: it neither waits
+        for the one in progress nor changes anything that run uses.
+        """
+        from copanion.core.model_usage import suspend_model_usage_accounting
+
+        context = self._read_session_context(session_id or self._session_id)
+        with bind_model_selection(ModelSelection(
+            model=model or None, reasoning_effort=reasoning_effort or None,
+        )), suspend_model_usage_accounting():
+            response = await self.llm_client.call(
+                system_prompt=self._SIDE_CHAT_SYSTEM,
+                messages=[
+                    *(self._prepare_llm_messages(context) if context is not None else []),
+                    {"role": "user", "content": self._SIDE_CHAT_BOUNDARY},
+                    *(earlier or []),
+                    {"role": "user", "content": question},
+                ],
+                tools=None,
+                temperature=self.temperature,
+                thinking_policy=self._build_thinking_policy(),
+            )
+        answer = str((response or {}).get("content") or "").strip()
+        if not answer:
+            raise RuntimeError("The model returned no answer")
+        return answer
 
     def rewind(self, turn_id: str, session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Take a session (the current one by default) back to before one of
@@ -3974,7 +4030,7 @@ Use the FULL PATH shown above when calling read_file."""
             "unrelated task or explicitly asks to discard it."
         )
 
-    def _prepare_llm_messages(self) -> List[Dict[str, Any]]:
+    def _prepare_llm_messages(self, context: Optional[Context] = None) -> List[Dict[str, Any]]:
         """Serialize conversation history into LLM-ready message format.
 
         Converts the internal conversation history to the format expected by
@@ -3983,6 +4039,7 @@ Use the FULL PATH shown above when calling read_file."""
         Returns:
             List of message dicts with role, content, and optional tool metadata
         """
+        context = context or self.context
         # Skill instructions are chronological events: preserve prior versions
         # and append replacements/clear markers where they were generated.
         # Removing or moving a sent skill would invalidate the cached history
@@ -3998,14 +4055,14 @@ Use the FULL PATH shown above when calling read_file."""
         except Exception:
             dedupe_frames = True
         if dedupe_frames:
-            for idx, msg in enumerate(self.context.conversation_history):
+            for idx, msg in enumerate(context.conversation_history):
                 meta = getattr(msg, "metadata", {}) or {}
                 if meta.get("source") == "dynamic_context_frame":
                     key = str(meta.get("dynamic_context_frame_key") or "")
                     if key:
                         latest_frame_idx_by_key[key] = idx
 
-        history = list(enumerate(self.context.conversation_history))
+        history = list(enumerate(context.conversation_history))
         if dedupe_frames:
             # The discovery catalog is stable; active skills stay in history
             # order, after the tool results that caused their activation.
@@ -4018,7 +4075,7 @@ Use the FULL PATH shown above when calling read_file."""
             for key in prefix_keys:
                 if key in latest_frame_idx_by_key:
                     idx = latest_frame_idx_by_key[key]
-                    prefix.append((idx, self.context.conversation_history[idx]))
+                    prefix.append((idx, context.conversation_history[idx]))
             history = prefix + [(idx, msg) for idx, msg in history if idx not in prefix_indices]
 
         messages = []

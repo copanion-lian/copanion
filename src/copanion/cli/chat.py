@@ -95,7 +95,7 @@ def _build_command_registry() -> SlashCommandRegistry:
         ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
         McpCommand,
     )
-    from copanion.cli.commands.edit_cmds import RetryCommand, RewindCommand, CopyCommand
+    from copanion.cli.commands.edit_cmds import RetryCommand, RewindCommand, CopyCommand, SideQuestionCommand
     from copanion.cli.commands.file_cmds import OpenCommand, RevealCommand
 
     registry = SlashCommandRegistry()
@@ -106,7 +106,7 @@ def _build_command_registry() -> SlashCommandRegistry:
         ContextCommand, EnvCommand, VersionCommand,
         ModelCommand, EffortCommand, ToolsCommand, SkillsCommand, MemoryCommand,
         McpCommand,
-        RetryCommand, RewindCommand, CopyCommand,
+        RetryCommand, RewindCommand, CopyCommand, SideQuestionCommand,
         OpenCommand, RevealCommand,
     ]:
         registry.register(cmd_cls())
@@ -563,6 +563,9 @@ class ChatREPL:
             if self._question is not None and not self._question.done():
                 self._question.set_result(text)
                 self.renderer.render_slash_result("  ↪ Answer sent.")
+                continue
+            if text.startswith("/") and self.command_registry.works_while_running(text):
+                await self._dispatch_slash(text)
                 continue
             if text.startswith("/") and self.command_registry.is_known_command(text):
                 # Meant for the CLI, not for the model.

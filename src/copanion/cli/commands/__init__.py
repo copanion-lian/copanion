@@ -35,6 +35,10 @@ class SlashCommandRegistry:
         """
         return self._resolve_name(raw_input) in self._commands
 
+    def works_while_running(self, raw_input: str) -> bool:
+        command = self._commands.get(self._resolve_name(raw_input))
+        return command is not None and command.while_running
+
     def completes_argument(self, line: str) -> bool:
         """True when ``line`` is a command name, a space and at most one word."""
         return self._argument_command(line) is not None

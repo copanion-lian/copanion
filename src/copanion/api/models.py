@@ -1,6 +1,6 @@
 """API request and response models."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 
@@ -74,6 +74,24 @@ class RunTaskRequest(BaseModel):
             "Delivered to the model as native image input."
         ),
     )
+
+
+class SideChatMessage(BaseModel):
+    """One message of a side chat."""
+
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class SideChatRequest(BaseModel):
+    """A question about a conversation, asked beside it."""
+
+    question: str = Field(..., min_length=1)
+    earlier: List[SideChatMessage] = Field(
+        default_factory=list, description="The side chat so far, oldest first"
+    )
+    model: Optional[str] = None
+    reasoning_effort: Optional[str] = None
 
 
 class RunTaskResponse(BaseModel):

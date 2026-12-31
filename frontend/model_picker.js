@@ -202,62 +202,34 @@
 
     // ── Sharing the composer's bottom row ───────────────────────────────
 
-    // The row also holds the attach button, the attached-files chip and the
-    // send button. Where it is too short for all of it, in this order: the
-    // files chip folds to its icon and a count (.is-tight); the model name
-    // is cut short; and once less than MODEL_NAME_LEAST of the name would be
-    // left, the pickers and the send button move to a line of their own
-    // (--row-least is the room they need to stay beside the rest). It is
-    // decided here and not by window width because it depends on what the
-    // row holds: how many files, which model, which effort.
+    // The row also holds the attach button and the send button. Where it is too
+    // short for all of it the model name is cut short, and once less than
+    // MODEL_NAME_LEAST of the name would be left, the pickers and the send
+    // button move to a line of their own (--row-least is the room they need to
+    // stay beside the rest). It is decided here and not by window width because
+    // it depends on which model and which effort the row holds.
     const MODEL_NAME_LEAST = 56;        // px of the model name, about nine characters
 
     function fit() {
         const right = picker.els && picker.els.model.wrap.parentElement;
-        const bar = right && right.closest('.composer-bar');
-        const left = bar && bar.querySelector('.composer-left');
-        if (!left || !bar.clientWidth) return;
-        const chip = left.querySelector('.summary-btn');
-        const count = chip && /\d+/.exec((chip.querySelector('.summary-count') || chip).textContent);
-        if (count) chip.dataset.count = count[0];
-        else if (chip) delete chip.dataset.count;
-
+        if (!right || !right.clientWidth) return;
         const gap = box => parseFloat(getComputedStyle(box).columnGap) || 0;
         const controls = [...right.children].filter(control => !control.hidden);
-        let whole = gap(right) * (controls.length - 1);     // every name in full
-        let least = whole;                                  // the model name cut to the least
-        for (const control of controls) {
-            const [full, enough] = roomFor(control);
-            whole += full;
-            least += enough;
-        }
+        const least = controls.reduce((sum, control) => sum + roomFor(control), gap(right) * (controls.length - 1));
         right.style.setProperty('--row-least', `${Math.ceil(least)}px`);
-
-        // A pixel is kept spare so that rounding cannot cut a name by a hair.
-        const room = bar.clientWidth - gap(bar) - 1;
-        const taken = () => left.getBoundingClientRect().width;
-        bar.classList.remove('is-tight');
-        const unfolded = taken();
-        if (unfolded + whole <= room) return;
-        bar.classList.add('is-tight');
-        // Folding is for sharing a line. Where the pickers take their own
-        // line even so, the chip stays whole if its line has room for it.
-        if (taken() + least > room && unfolded <= bar.clientWidth) bar.classList.remove('is-tight');
     }
 
-    // The room a control of the row takes with its name in full, and the
-    // least it can do with on a line it shares.
+    // The least room a control can do with on a line it shares.
     function roomFor(control) {
         const button = control.querySelector('.picker-btn');
         if (!button) {
             const style = getComputedStyle(control);
-            const width = control.getBoundingClientRect().width + parseFloat(style.marginLeft) + parseFloat(style.marginRight);
-            return [width, width];
+            return control.getBoundingClientRect().width + parseFloat(style.marginLeft) + parseFloat(style.marginRight);
         }
         const value = button.querySelector('.picker-value');
         const around = button.getBoundingClientRect().width - value.clientWidth;    // padding and arrow
         const full = Math.min(around + value.scrollWidth, parseFloat(getComputedStyle(button).maxWidth) || Infinity);
-        return [full, control.dataset.picker === 'model' ? Math.min(full, around + MODEL_NAME_LEAST) : full];
+        return control.dataset.picker === 'model' ? Math.min(full, around + MODEL_NAME_LEAST) : full;
     }
 
     function fitSoon() {
@@ -268,24 +240,13 @@
         });
     }
 
-    // Fit the row again when its width changes, when the other controls
-    // change (files attached or removed, an upload in progress), and once
-    // the fonts have loaded.
+    // Fit the row again when its width changes, when a control comes or goes
+    // (the context button), and once the fonts have loaded.
     function watchRow(host) {
         const bar = host.closest('.composer-bar');
-        const left = bar && bar.querySelector('.composer-left');
-        if (!left) return;
-        if (typeof ResizeObserver === 'function') {
-            const resized = new ResizeObserver(fitSoon);
-            resized.observe(bar);
-            resized.observe(left);
-        } else {
-            window.addEventListener('resize', fitSoon);
-        }
-        // A new count can be as wide as the old one, so the text is watched too.
-        if (typeof MutationObserver === 'function') {
-            new MutationObserver(fitSoon).observe(left, {subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden']});
-        }
+        if (!bar) return;
+        new ResizeObserver(fitSoon).observe(bar);
+        new MutationObserver(fitSoon).observe(host, {childList: true, subtree: true, attributes: true, attributeFilter: ['hidden']});
         if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitSoon);
     }
 
