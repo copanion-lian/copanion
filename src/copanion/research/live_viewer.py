@@ -13,6 +13,8 @@ from urllib.parse import quote
 
 from loguru import logger
 
+from copanion.assets import ASSETS
+
 # Set by the native HTTP/WebSocket entry point, so forwarded ports and URL
 # prefixes come from the user's connection rather than the server's bind address.
 public_base: ContextVar[str | None] = ContextVar("research_viewer_public_base", default=None)
@@ -20,7 +22,7 @@ public_base: ContextVar[str | None] = ContextVar("research_viewer_public_base", 
 
 @lru_cache(maxsize=1)
 def viewer_module():
-    path = Path(__file__).resolve().parents[3] / "scripts/demo/live_view.py"
+    path = ASSETS / "scripts/demo/live_view.py"
     spec = importlib.util.spec_from_file_location("copanion_live_view", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

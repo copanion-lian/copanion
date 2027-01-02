@@ -682,13 +682,15 @@ def initialize_skill_executor(
         return None
 
     from pathlib import Path
-    
+
+    from copanion.assets import ASSETS
+
     # Look for skills directory relative to project root
     # Try multiple possible locations
     possible_paths = [
         Path(settings.file_base_path) / "skills" if settings.file_base_path else None,
         Path.cwd() / "skills",
-        Path(__file__).parent.parent.parent.parent / "skills",  # repo root
+        ASSETS / "skills",
     ]
     
     skill_dirs = []

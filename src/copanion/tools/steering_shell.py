@@ -1,8 +1,9 @@
 """Host-owned shell for model-authored steering content."""
 from html.parser import HTMLParser
 import json
-from pathlib import Path
 import re
+
+from copanion.assets import ASSETS
 
 TEXT_FIELDS = (
     "content_title", "feedback_title", "feedback_label", "feedback_placeholder",
@@ -64,7 +65,7 @@ def validate_content(request):
 
 
 def load_shell():
-    skills = Path(__file__).resolve().parents[3] / "skills"
+    skills = ASSETS / "skills"
     root = skills / "iai-l4-auto-research-steering-renderer/templates"
     return {
         "html": (root / "steering-shell.html").read_text(encoding="utf-8"),

@@ -14,7 +14,7 @@ Open PowerShell, then:
 
 ```powershell
 # 1. Get the repo (or download the ZIP from GitHub and extract)
-git clone https://github.com/research-release/copanion.git
+git clone https://github.com/copanion-lian/copanion.git
 cd copanion
 
 # 2. Run the installer (handles env, deps, Playwright, .env, shortcut)

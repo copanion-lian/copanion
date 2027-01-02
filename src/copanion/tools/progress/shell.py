@@ -4,6 +4,8 @@ import json
 from html.parser import HTMLParser
 from pathlib import Path
 
+from copanion.assets import ASSETS
+
 
 class _BodyParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
@@ -21,8 +23,8 @@ def shell_directory(agent):
     }:
         root = Path(skill.path)
         return (root.parent if root.is_file() else root) / 'scripts'
-    # Source-tree fallback used by standalone publication tools and tests.
-    return Path(__file__).resolve().parents[4] / 'skills/iai-l4-research-progress-renderer/scripts'
+    # Fallback used by standalone publication tools and tests.
+    return ASSETS / 'skills/iai-l4-research-progress-renderer/scripts'
 
 
 def compose_report_shell(request, agent):

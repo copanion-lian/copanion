@@ -1,13 +1,22 @@
 # Quick Start
 
-Install Copanion from source, configure a model service, and start a conversation.
-Use **Python 3.10+** (3.11 recommended) and Git. The same installation supports
+Install Copanion, configure a model service, and start a conversation.
+Use **Python 3.10+** (3.11 recommended). The same installation supports
 terminal tasks, the WebUI, and the HTTP API.
+
+## Install from PyPI
+
+```bash
+pip install copanion
+python -m playwright install chromium
+```
+
+Then [configure a model service](#configure-a-model-service) in `~/.copanion/.env`.
 
 ## Install from source
 
 ```bash
-git clone https://github.com/research-release/copanion.git
+git clone https://github.com/copanion-lian/copanion.git
 cd copanion
 ```
 

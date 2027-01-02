@@ -98,44 +98,27 @@ used the official Docker harness.
 
 ## Getting started
 
-You need Git, **Python 3.10+** (3.11 recommended), and a model endpoint that
-supports tool calling and streaming.
+You need **Python 3.10+** (3.11 recommended) and a model endpoint that supports
+tool calling and streaming.
 
 ### 1. Install Copanion
 
-On macOS or Linux, clone the repository and install Copanion in a virtual environment.
+Install Copanion, then the browser it uses to open web pages. A
+[virtual environment](https://docs.python.org/3/library/venv.html) is recommended.
 
 ```bash
-git clone https://github.com/research-release/copanion.git
-cd copanion
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
+pip install copanion
 python -m playwright install chromium
-cp .env.example .env
 ```
 
-<details>
-<summary>Windows PowerShell</summary>
-
-```powershell
-git clone https://github.com/research-release/copanion.git
-cd copanion
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e .
-python -m playwright install chromium
-Copy-Item .env.example .env
-```
-
-</details>
+To work on the code, [install from source](QUICKSTART.md#install-from-source) instead.
 
 [Installation and troubleshooting](QUICKSTART.md) · [Docker setup](DOCKER_README.md)
 
 ### 2. Connect a model
 
-Open `.env` and set your provider’s API base URL, key, and model ID. For an
-OpenAI-compatible Chat Completions endpoint, use these settings.
+Create `~/.copanion/.env` and set your provider’s API base URL, key, and model ID.
+For an OpenAI-compatible Chat Completions endpoint, use these settings.
 
 ```dotenv
 LLM_PROTOCOL=openai
@@ -151,7 +134,7 @@ first run or configure a separate embedding endpoint. [Model providers and embed
 
 ### 3. Start your first study
 
-To see interactive research reports, launch the WebUI from the repository root.
+To see interactive research reports, launch the WebUI.
 
 ```bash
 copanion serve --host 127.0.0.1 --port 8000
