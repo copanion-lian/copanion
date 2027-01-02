@@ -103,8 +103,8 @@ tool calling and streaming.
 
 ### 1. Install Copanion
 
-In a [virtual environment](https://docs.python.org/3/library/venv.html), install
-Copanion and the browser it uses.
+Install Copanion, then the browser it uses to open web pages. A
+[virtual environment](https://docs.python.org/3/library/venv.html) is recommended.
 
 ```bash
 pip install copanion
