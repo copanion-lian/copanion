@@ -25,6 +25,7 @@ from starlette.requests import Request
 from loguru import logger
 
 from copanion import __version__
+from copanion.assets import ASSETS
 from copanion.core.bootstrap import (
     bootstrap_agent,
     create_browser_context,
@@ -1659,7 +1660,7 @@ def create_app(
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     # Chat frontend - conversational UI
-    frontend_dir = Path(__file__).parent.parent.parent.parent / "frontend"
+    frontend_dir = ASSETS / "frontend"
     if frontend_dir.exists():
         app.mount("/chat-static", StaticFiles(directory=str(frontend_dir)), name="chat-static")
 

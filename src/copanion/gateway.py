@@ -37,6 +37,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from loguru import logger
 
 from copanion import __version__
+from copanion.assets import ASSETS
 from copanion.api.workspace_preview import RefuseSandboxedPages
 
 
@@ -664,7 +665,7 @@ def create_gateway_app() -> FastAPI:
         return response
 
     # Serve frontend static files
-    frontend_dir = Path(__file__).parent.parent.parent / "frontend"
+    frontend_dir = ASSETS / "frontend"
 
     # ── User info endpoint ────────────────────────────────────────
     @app.get("/api/userinfo")

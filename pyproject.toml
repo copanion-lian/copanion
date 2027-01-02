@@ -1,16 +1,16 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling", "hatch-fancy-pypi-readme"]
+build-backend = "hatchling.build"
 
 [project]
 name = "copanion"
 version = "1.1.0"
-description = "A generalist AI agent with LLM-driven agentic loop for complex task automation"
-readme = "README.md"
+description = "A generalist AI agent for trustworthy auto research."
+dynamic = ["readme"]
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
-    {name = "Copanion Team", email = "team@copanion.dev"}
+    {name = "Copanion Team", email = "copanion.lian@outlook.com"}
 ]
 keywords = ["ai", "agent", "llm", "automation", "browser", "shell"]
 classifiers = [
@@ -93,20 +93,40 @@ legacy-docs = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/research-release/copanion"
-Documentation = "https://github.com/research-release/copanion/blob/main/docs/README.md"
-Repository = "https://github.com/research-release/copanion.git"
-Issues = "https://github.com/research-release/copanion/issues"
+Homepage = "https://github.com/copanion-lian/copanion"
+Documentation = "https://github.com/copanion-lian/copanion/blob/main/docs/README.md"
+Repository = "https://github.com/copanion-lian/copanion.git"
+Issues = "https://github.com/copanion-lian/copanion/issues"
 
 [project.scripts]
 copanion = "copanion.cli.entry:main"
 copanion-check-deps = "copanion.system_deps:main"
 
-[tool.setuptools]
-packages = {find = {where = ["src"]}}
+[tool.hatch.build.targets.wheel]
+packages = ["src/copanion"]
 
-[tool.setuptools.package-dir]
-"" = "src"
+# Read through copanion.assets.
+[tool.hatch.build.targets.wheel.force-include]
+frontend = "copanion/_assets/frontend"
+skills = "copanion/_assets/skills"
+companions = "copanion/_assets/companions"
+"scripts/demo" = "copanion/_assets/scripts/demo"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/frontend", "/skills", "/companions", "/scripts/demo"]
+
+# Links and images in the README are relative, which PyPI cannot follow.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+fragments = [{path = "README.md"}]
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '((?:src|srcset)=")(?!https?:)'
+replacement = '\1https://raw.githubusercontent.com/copanion-lian/copanion/main/'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(\]\(|href=")(?!https?:|#)'
+replacement = '\1https://github.com/copanion-lian/copanion/blob/main/'
 
 [tool.black]
 line-length = 100

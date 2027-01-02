@@ -8,6 +8,8 @@ from typing import Dict, List, Optional
 
 from loguru import logger
 
+from copanion.assets import ASSETS
+
 
 # Maximum characters for the compact summary injected into every system prompt.
 # ~350 tokens at 4 chars/token.
@@ -478,15 +480,9 @@ Right now:
 # ── Module-level helpers ─────────────────────────────────────────────────
 
 def _find_companions_dir() -> Optional[Path]:
-    """Locate the companions/ directory relative to the package."""
-    # Walk up from this file's location to find the repo root
-    here = Path(__file__).resolve()
-    for parent in [here.parent, here.parent.parent, here.parent.parent.parent,
-                   here.parent.parent.parent.parent]:
-        candidate = parent / "companions"
-        if candidate.is_dir():
-            return candidate
-    return None
+    """Locate the companions/ directory."""
+    path = ASSETS / "companions"
+    return path if path.is_dir() else None
 
 
 def load_persona_template(slug: str) -> Optional[str]:

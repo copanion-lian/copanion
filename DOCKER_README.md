@@ -14,7 +14,7 @@
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/research-release/copanion.git
+git clone https://github.com/copanion-lian/copanion.git
 cd copanion
 ```
 
